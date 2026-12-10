@@ -1,5 +1,6 @@
 /** Browser entry for the Web client. */
 import '@deepseek-ai/dsh-client-ui-theme/brand-font.css'
+import './mobile.css'
 import { AppWebEntry, applyIndexInjections } from '@deepseek-ai/dsh-client-web'
 
 interface DesktopBootGlobal {
@@ -35,6 +36,28 @@ try {
     }).catch((error: unknown) => { gate.reject(error) })
   }
   void entry.run(desktop === undefined ? undefined : reportFailure)
+  if (desktop === undefined && window.name === 'weilai-mobile-app') {
+    const backBtn = document.createElement('button')
+    backBtn.type = 'button'
+    backBtn.textContent = '← 切换电脑'
+    Object.assign(backBtn.style, {
+      position: 'fixed',
+      right: '12px',
+      top: 'calc(10px + env(safe-area-inset-top, 0px))',
+      zIndex: '9999',
+      padding: '6px 12px',
+      borderRadius: '999px',
+      border: '1px solid rgba(148,163,184,0.35)',
+      background: 'rgba(11,8,45,0.82)',
+      color: '#eef2ff',
+      fontSize: '12px',
+      fontWeight: '600',
+      backdropFilter: 'blur(12px)',
+      cursor: 'pointer',
+    })
+    backBtn.addEventListener('click', () => { window.history.back() })
+    document.body.append(backBtn)
+  }
 } catch (reason) {
   reportFailure(reason)
 }

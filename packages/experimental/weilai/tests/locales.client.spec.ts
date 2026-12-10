@@ -8,6 +8,6 @@ it('ships complete, nonempty dictionaries with the same interpolation parameters
     expect(en[key].trim()).not.toBe('')
     expect(zh[key].match(/\{\w+\}/g)?.sort()).toEqual(en[key].match(/\{\w+\}/g)?.sort())
   }
-  expect(zh.signIn).toBe('登录 WeiLai.Chat')
+  expect(zh.signIn).toBe('登录 未来Ai')
   expect(en.navImage).toBe('Image studio')
 })

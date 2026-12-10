@@ -10,6 +10,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import { z } from 'zod'
 import type { WeilaiAuth } from './auth.ts'
 import { weilaiCollabConfigSchema, type WeilaiCollabManager } from './collab.ts'
+import { weilaiRemoteUpdateSchema, type WeilaiRemoteManager } from './remote.ts'
 import { toPublicWeilaiKey } from './store.ts'
 import { WeilaiError } from './errors.ts'
 import {
@@ -43,6 +44,7 @@ const generate = z.object({
 const edit = generate.extend({ image: nonBlank, mask: nonBlank.optional() })
 const pngPath = /^\/images\/([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\.png)$/
 const historyEntryPrefix = '/image/history/'
+const remoteDevicePrefix = '/remote/devices/'
 const jsonBodyLimit = 1024 * 1024
 const imageBodyLimit = 2 * Math.ceil(WEILAI_IMAGE_MAX_BYTES / 3) * 4 + jsonBodyLimit
 
@@ -132,12 +134,19 @@ async function keyDirectory(auth: WeilaiAuth, fetchFn: typeof fetch): Promise<We
  * @param ctx - plugin context with WebServer and Connection.
  * @param auth - Host sign-in owner.
  * @param collab - Host collaboration preferences and route synchronization.
+ * @param remote - Host remote access bridge and relay tunnel manager.
  * @param outputDir - directory containing generated previews.
  * @param fetchFn - lifecycle-bound Fetch implementation.
  * @param signal - aborts HTTP input when the plugin unloads.
  */
 export function registerWeilaiHttpApi(
-  ctx: Context, auth: WeilaiAuth, collab: WeilaiCollabManager, outputDir: string, fetchFn: typeof fetch, signal: AbortSignal,
+  ctx: Context,
+  auth: WeilaiAuth,
+  collab: WeilaiCollabManager,
+  remote: WeilaiRemoteManager,
+  outputDir: string,
+  fetchFn: typeof fetch,
+  signal: AbortSignal,
 ): void {
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -216,6 +225,18 @@ export function registerWeilaiHttpApi(
           case 'POST /collab/auto-assign':
             result = await collab.autoAssign()
             break
+          case 'GET /remote':
+            result = await remote.getState()
+            break
+          case 'POST /remote': {
+            const patch = await body(req, weilaiRemoteUpdateSchema)
+            signal.throwIfAborted()
+            result = await remote.update(patch)
+            break
+          }
+          case 'POST /remote/rotate-code':
+            result = await remote.rotatePairingCode()
+            break
           case 'GET /image/models':
             result = await imageModels(auth, fetchFn)
             break
@@ -233,6 +254,13 @@ export function registerWeilaiHttpApi(
             break
           }
           default: {
+            if (req.method === 'DELETE' && pathname.startsWith(remoteDevicePrefix)) {
+              const mobileId = decodeURIComponent(pathname.slice(remoteDevicePrefix.length)).trim()
+              if (mobileId.length > 0 && mobileId.length <= 128) {
+                result = await remote.revokeDevice(mobileId)
+                break
+              }
+            }
             if (req.method === 'DELETE' && pathname.startsWith(historyEntryPrefix)) {
               const filename = pathname.slice(historyEntryPrefix.length)
               if (WEILAI_IMAGE_FILENAME.test(filename)) {

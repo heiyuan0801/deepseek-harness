@@ -6,6 +6,7 @@ import { WeilaiAuth } from './auth.ts'
 import { WeilaiCollabManager } from './collab.ts'
 import { registerWeilaiHttpApi } from './http-api.ts'
 import { registerWeilaiImageTools } from './image-tools.ts'
+import { WeilaiRemoteManager } from './remote.ts'
 import { WeilaiAuthStore } from './store.ts'
 
 /** Loader name for the WeiLai Host plugin. */
@@ -20,6 +21,8 @@ export interface Config {
   authFile?: string
   /** Collaboration preferences override. Defaults to `$DSH_HOME/weilai-collab.json`. */
   collabFile?: string
+  /** Remote access preferences override. Defaults to `$DSH_HOME/weilai-remote.json`. */
+  remoteFile?: string
   /** Saved PNG and image history directory override. Defaults to `$DSH_HOME/data/weilai/images`. */
   outputDir?: string
   /** Maximum duration of one upstream HTTP request and its response body. */
@@ -30,6 +33,7 @@ export interface Config {
 export const Config: z<Partial<Config>, Config> = z.object({
   authFile: z.string().min(1).required(false),
   collabFile: z.string().min(1).required(false),
+  remoteFile: z.string().min(1).required(false),
   outputDir: z.string().min(1).required(false),
   requestTimeoutMs: z.number().step(1).min(1).max(2_147_483_647).default(180_000),
 }).default({})
@@ -48,15 +52,18 @@ export function apply(ctx: Context, config: Config): void {
     return fetch(input, { ...init, signal: AbortSignal.any(signals) })
   }
   const collab = new WeilaiCollabManager(ctx, config.collabFile)
+  const remote = new WeilaiRemoteManager(ctx, { filePath: config.remoteFile })
   const auth = new WeilaiAuth(ctx, new WeilaiAuthStore(config.authFile), fetchFn, lifecycle.signal, groups => collab.syncWithRoutes(groups))
   ctx.effect(function* () {
     yield async () => {
       lifecycle.abort()
+      await remote.dispose()
       await auth.dispose()
       await collab.dispose()
     }
     void auth.restore()
+    void remote.start()
   }, 'weilai: sign-in lifecycle')
-  registerWeilaiHttpApi(ctx, auth, collab, outputDir, fetchFn, lifecycle.signal)
+  registerWeilaiHttpApi(ctx, auth, collab, remote, outputDir, fetchFn, lifecycle.signal)
   registerWeilaiImageTools(ctx, () => auth.getConfig(), outputDir, fetchFn)
 }

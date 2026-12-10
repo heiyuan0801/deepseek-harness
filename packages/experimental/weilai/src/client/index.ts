@@ -16,6 +16,7 @@ import { WeilaiAccountSection } from './WeilaiAccountSection.tsx'
 import { WeilaiCollabComposerPill, WeilaiCollabModal, WeilaiCollabSection } from './WeilaiCollab.tsx'
 import { WeilaiImageIcon, WeilaiImagePanel } from './WeilaiImagePanel.tsx'
 import { WeilaiLoginModal } from './WeilaiLoginModal.tsx'
+import { WeilaiRemoteSection } from './WeilaiRemote.tsx'
 
 export { WEILAI_API_PREFIX } from '../types.ts'
 
@@ -71,6 +72,9 @@ export function apply(ctx: Context): void {
   ctx.slots.inject('settings.section', () => ctx.slots.register({
     name: 'settings.section', id: 'weilai-collab', order: -5, label: () => t('navCollab'), locale: 'weilai', inject: provideStore,
   }, WeilaiCollabSection))
+  ctx.slots.inject('settings.section', () => ctx.slots.register({
+    name: 'settings.section', id: 'weilai-remote', order: -3, label: () => t('navRemote'), locale: 'weilai', inject: provideStore,
+  }, WeilaiRemoteSection))
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: panelId, locale: 'weilai', inject: provideStore,
   }, WeilaiImagePanel))

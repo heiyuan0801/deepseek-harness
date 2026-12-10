@@ -277,6 +277,79 @@ export interface WeilaiImageHistoryEntry extends WeilaiImageGenerationResult {
 /** An edited PNG saved by the Host. */
 export type WeilaiImageEditResult = WeilaiImageGenerationResult
 
+/** Transport used by a paired mobile device. */
+export type WeilaiRemoteVia = 'lan' | 'relay'
+
+/** Outbound relay tunnel connection status. */
+export type WeilaiRemoteRelayStatus = 'disabled' | 'unconfigured' | 'connecting' | 'connected' | 'error'
+
+/** A mobile client authorized to access this desktop host remotely. */
+export interface WeilaiRemotePairedDevice {
+  id: string
+  name: string
+  via: WeilaiRemoteVia
+  createdAt: string
+  lastSeenAt: string
+}
+
+/** QR pairing payload encoded for the 未来Ai mobile app. */
+export interface WeilaiRemotePairingPayload {
+  v: 1
+  deviceId: string
+  deviceName: string
+  code: string
+  relayUrl?: string | undefined
+  lanUrls: string[]
+}
+
+/** Browser-safe remote access status returned to the desktop settings UI. */
+export interface WeilaiRemotePublicState {
+  enabled: boolean
+  deviceId: string
+  deviceName: string
+  pairingCode: string
+  lanEnabled: boolean
+  lanPort: number
+  lanActivePort?: number | undefined
+  lanUrls: string[]
+  lanError?: string | undefined
+  relayEnabled: boolean
+  relayUrl: string
+  hasRelaySecret: boolean
+  relayStatus: WeilaiRemoteRelayStatus
+  relayError?: string | undefined
+  pairedDevices: WeilaiRemotePairedDevice[]
+  pairingPayload: WeilaiRemotePairingPayload
+  directPairUrl?: string | undefined
+}
+
+/** Partial update accepted by `POST /weilai/api/remote`. */
+export interface WeilaiRemoteUpdateRequest {
+  enabled?: boolean | undefined
+  deviceName?: string | undefined
+  lanEnabled?: boolean | undefined
+  lanPort?: number | undefined
+  relayEnabled?: boolean | undefined
+  relayUrl?: string | undefined
+  relaySecret?: string | undefined
+}
+
+/**
+ * Normalize an optional remote relay server URL.
+ * @param input - user-provided HTTP(S) relay server URL or empty string.
+ * @returns normalized origin+path without trailing slash, or empty string when blank.
+ */
+export function normalizeWeilaiRelayUrl(input?: string): string {
+  const trimmed = input?.trim() ?? ''
+  if (!trimmed) return ''
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  const url = new URL(withScheme)
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password || url.search || url.hash) {
+    throw new TypeError('Enter an HTTP or HTTPS relay server URL without credentials, query, or fragment.')
+  }
+  return url.origin + url.pathname.replace(/\/+$/, '')
+}
+
 /**
  * Match image-only group markers in a display label.
  * @param label - group or key name.

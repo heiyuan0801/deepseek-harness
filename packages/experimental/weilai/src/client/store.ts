@@ -5,18 +5,21 @@ import type {
   WeilaiApiKeyItem, WeilaiCollabConfig, WeilaiCollabStateResponse, WeilaiCreateKey, WeilaiImageBatchResult,
   WeilaiImageEditRequest, WeilaiImageGenerationRequest, WeilaiImageGenerationResult, WeilaiImageHistoryEntry,
   WeilaiKeyGroup, WeilaiKeyPreferences, WeilaiPublicSettings, WeilaiRegisterAccountRequest,
-  WeilaiSendVerifyCodeRequest, WeilaiSendVerifyCodeResult, WeilaiStatusResponse,
+  WeilaiRemotePublicState, WeilaiRemoteUpdateRequest, WeilaiSendVerifyCodeRequest, WeilaiSendVerifyCodeResult,
+  WeilaiStatusResponse,
 } from '../types.ts'
 import { WeilaiClientError, type WeilaiClientApi } from './api.ts'
 import type { WeilaiLocaleKey } from './locales.ts'
 
-type Operation = 'status' | 'settings' | 'login' | 'verifyCode' | 'keys' | 'account' | 'models' | 'image' | 'history' | 'collab'
+type Operation =
+  | 'status' | 'settings' | 'login' | 'verifyCode' | 'keys' | 'account' | 'models' | 'image' | 'history' | 'collab' | 'remote'
 
 /** Immutable snapshot read by the browser's subscribed surfaces. */
 export interface WeilaiClientState {
   status: WeilaiStatusResponse | undefined
   publicSettings: WeilaiPublicSettings | undefined
   collab: WeilaiCollabStateResponse | undefined
+  remote: WeilaiRemotePublicState | undefined
   keys: readonly WeilaiApiKeyItem[]
   groups: readonly WeilaiKeyGroup[]
   imageModels: readonly string[]
@@ -47,7 +50,7 @@ function errorKey(error: unknown, fallback: WeilaiLocaleKey): WeilaiLocaleKey {
 /** Coordinate request status and keep credentials out of Client state. */
 export class WeilaiClientStore {
   private snapshot: WeilaiClientState = {
-    status: undefined, publicSettings: undefined, collab: undefined, keys: [], groups: [],
+    status: undefined, publicSettings: undefined, collab: undefined, remote: undefined, keys: [], groups: [],
     imageModels: WEILAI_DEFAULT_IMAGE_MODELS, gallery: [], history: [],
     loginOpen: false, collabOpen: false, loading: {}, error: {},
   }
@@ -200,6 +203,42 @@ export class WeilaiClientStore {
       const collab = await this.api.autoAssignCollab()
       this.patch({ collab })
       return collab
+    })
+  }
+
+  /** Load desktop remote access status and QR pairing metadata. */
+  async loadRemote(): Promise<WeilaiRemotePublicState | undefined> {
+    return this.run('remote', 'remoteFailed', async () => {
+      const remote = await this.api.remote()
+      this.patch({ remote })
+      return remote
+    })
+  }
+
+  /** @param patch - updated remote access settings. @returns refreshed remote state. */
+  async updateRemote(patch: WeilaiRemoteUpdateRequest): Promise<WeilaiRemotePublicState | undefined> {
+    return this.run('remote', 'remoteFailed', async () => {
+      const remote = await this.api.updateRemote(patch)
+      this.patch({ remote })
+      return remote
+    })
+  }
+
+  /** Rotate pairing code for future QR scans. */
+  async rotateRemoteCode(): Promise<WeilaiRemotePublicState | undefined> {
+    return this.run('remote', 'remoteFailed', async () => {
+      const remote = await this.api.rotateRemoteCode()
+      this.patch({ remote })
+      return remote
+    })
+  }
+
+  /** @param mobileId - paired mobile id to revoke immediately. */
+  async revokeRemoteDevice(mobileId: string): Promise<WeilaiRemotePublicState | undefined> {
+    return this.run('remote', 'remoteFailed', async () => {
+      const remote = await this.api.revokeRemoteDevice(mobileId)
+      this.patch({ remote })
+      return remote
     })
   }
 

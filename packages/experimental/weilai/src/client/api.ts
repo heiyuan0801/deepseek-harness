@@ -4,7 +4,8 @@ import { z } from 'zod'
 import { WEILAI_API_PREFIX } from '../types.ts'
 import type {
   WeilaiApiKeyLogin, WeilaiCollabConfig, WeilaiCreateKey, WeilaiGroupId, WeilaiImageEditRequest, WeilaiImageGenerationRequest,
-  WeilaiKeyId, WeilaiKeyPreferences, WeilaiRegisterAccountRequest, WeilaiSendVerifyCodeRequest, WeilaiUserId,
+  WeilaiKeyId, WeilaiKeyPreferences, WeilaiRegisterAccountRequest, WeilaiRemoteUpdateRequest, WeilaiSendVerifyCodeRequest,
+  WeilaiUserId,
 } from '../types.ts'
 
 const id = z.number().int().positive()
@@ -42,6 +43,35 @@ const collabRole = z.object({
 const collabState = z.object({
   config: z.object({ enabled: z.boolean(), autoTeamMode: z.boolean(), roles: z.array(collabRole) }),
   availableRoutes: z.array(groupSummary),
+})
+const remotePairedDevice = z.object({
+  id: string, name: string, via: z.enum(['lan', 'relay']), createdAt: string, lastSeenAt: string,
+})
+const remoteState = z.object({
+  enabled: z.boolean(),
+  deviceId: string,
+  deviceName: string,
+  pairingCode: string,
+  lanEnabled: z.boolean(),
+  lanPort: z.number(),
+  lanActivePort: z.number().optional(),
+  lanUrls: z.array(string),
+  lanError: text,
+  relayEnabled: z.boolean(),
+  relayUrl: string,
+  hasRelaySecret: z.boolean(),
+  relayStatus: z.enum(['disabled', 'unconfigured', 'connecting', 'connected', 'error']),
+  relayError: text,
+  pairedDevices: z.array(remotePairedDevice),
+  pairingPayload: z.object({
+    v: z.literal(1),
+    deviceId: string,
+    deviceName: string,
+    code: string,
+    relayUrl: text,
+    lanUrls: z.array(string),
+  }),
+  directPairUrl: text,
 })
 const signIn = z.union([status, z.object({ requires2FA: z.literal(true), tempToken: string, maskedEmail: text })])
 const settings = z.object({
@@ -121,6 +151,10 @@ export function createWeilaiClientApi(base: string, fetchFn: typeof fetch, signa
     collab: () => request('/collab', collabState),
     saveCollab: (params: WeilaiCollabConfig) => request('/collab', collabState, 'POST', params),
     autoAssignCollab: () => request('/collab/auto-assign', collabState, 'POST'),
+    remote: () => request('/remote', remoteState),
+    updateRemote: (params: WeilaiRemoteUpdateRequest) => request('/remote', remoteState, 'POST', params),
+    rotateRemoteCode: () => request('/remote/rotate-code', remoteState, 'POST'),
+    revokeRemoteDevice: (mobileId: string) => request(`/remote/devices/${encodeURIComponent(mobileId)}`, remoteState, 'DELETE'),
     keys: () => request('/keys', z.object({ keys: z.array(key), groups: z.array(group) })),
     createKey: (params: WeilaiCreateKey) => request('/keys', z.object({ key }), 'POST', params),
     selectKeys: (params: WeilaiKeyPreferences) => request('/keys/select', status, 'POST', params),

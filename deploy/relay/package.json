@@ -1,0 +1,17 @@
+{
+  "name": "weilai-ai-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "未来Ai 轻量级远程控制反向隧道中转服务器 (Zero-DB HTTP/SSE/WebSocket Relay)",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

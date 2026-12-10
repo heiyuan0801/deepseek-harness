@@ -22,12 +22,14 @@ export function WeilaiAccountMenu({ store, openImage, wide, openSettings, t }: W
   const items: MenuEntry[] = config ? [
     { id: 'account', label: t('navAccount') },
     { id: 'collab', label: t('navCollab') },
+    { id: 'remote', label: t('navRemote') },
     { id: 'image', label: t('navImage') },
     { id: 'refresh', label: t('refresh'), disabled: state.loading.account === true },
     { id: 'settings', label: t('settings') },
     { id: 'sign-out', label: t('signOut'), danger: true, disabled: state.loading.account === true },
   ] : [
     { id: 'collab', label: t('navCollab') },
+    { id: 'remote', label: t('navRemote') },
     { id: 'settings', label: t('settings') },
   ]
 
@@ -36,6 +38,7 @@ export function WeilaiAccountMenu({ store, openImage, wide, openSettings, t }: W
     trigger.current?.focus()
     if (id === 'account') openSettings('weilai-account')
     if (id === 'collab') store.openCollab()
+    if (id === 'remote') openSettings('weilai-remote')
     if (id === 'settings') openSettings()
     if (id === 'image') openImage()
     if (id === 'refresh' || id === 'sign-out') {

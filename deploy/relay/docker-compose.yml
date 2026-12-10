@@ -1,0 +1,12 @@
+services:
+  weilai-relay:
+    build: .
+    container_name: weilai-ai-relay
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8787
+      # 可选：若希望仅允许指定密钥的电脑接入，取消注释并设置自定义密钥
+      # - RELAY_AUTH_SECRET=your-optional-shared-secret
