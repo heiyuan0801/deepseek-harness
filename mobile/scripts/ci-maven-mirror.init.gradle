@@ -1,0 +1,16 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.artifacts.ArtifactRepositoryContainer
+
+// Redirect Maven Central while preserving Google's Android Maven repository.
+def mirrorCentral = { repositories ->
+    repositories.withType(MavenArtifactRepository).configureEach { repository ->
+        if (repository.name == ArtifactRepositoryContainer.DEFAULT_MAVEN_CENTRAL_REPO_NAME) {
+            repository.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
+    }
+}
+
+gradle.beforeProject { project ->
+    mirrorCentral(project.buildscript.repositories)
+    mirrorCentral(project.repositories)
+}

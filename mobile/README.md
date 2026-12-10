@@ -6,13 +6,13 @@
 
 ```bash
 cd mobile
-npm install
+npm ci
 npm run build
 ```
 
 ## 2. 生成 Android APK
 
-前置要求：本机安装 JDK 17+ 与 Android SDK（Android Studio）。
+前置要求为 JDK 21 和 Android SDK Platform 37（可通过 Android Studio 安装）。GitHub Actions 使用 Google Cloud 的 Maven Central 镜像和 Gradle 缓存构建 APK。
 
 ```bash
 # 首次初始化 Android 原生工程
