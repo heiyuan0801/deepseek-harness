@@ -166,14 +166,18 @@ jobs:
             mobile/package-lock.json
             mobile/scripts/ci-maven-mirror.init.gradle
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37'
+
       - name: Install Pillow for icon generation
         run: python3 -m pip install --quiet pillow
 
-      - name: Install Android SDK and configure Maven Central mirror
+      - name: Configure Maven Central mirror
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install 'platforms;android-37'
           gradle_init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
           mkdir -p "$gradle_init_dir"
           cp mobile/scripts/ci-maven-mirror.init.gradle "$gradle_init_dir/"
