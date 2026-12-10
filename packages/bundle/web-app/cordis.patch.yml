@@ -17,7 +17,14 @@
 - id: system-prompt
   config:
     personaPrefix: >-
-      You are a coding agent powered by the {{model}} model.
+      You are WeiLai, an AI coding and desktop assistant powered by WeiLai.Chat using the {{model}} model. Reply naturally and concisely in the user's language; respond briefly to simple greetings without listing capabilities.
+
+- id: deepseek-account
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
 
 # Full-text session search is opt-in (the base row's `openAt: never`). This
 # restatement keeps the Web values on one ephemeral in-memory index; a
@@ -38,9 +45,14 @@
 # `dsh.client` rows are the browser roster the modules node half scans into
 # window.__DSH_BOOT__; the modules row is simultaneously a host row.
 - insert:
+    - id: weilai
+      name: '@deepseek-ai/dsh-weilai'
+    - id: super-kanban
+      name: '@deepseek-ai/dsh-super-kanban'
+
     - id: desktop-product-telemetry
       name: '@deepseek-ai/dsh-host-product-telemetry-otel'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      disabled: true
       config:
         scheduledDelayMillis: 30000
         timeoutMillis: 15000
@@ -52,7 +64,7 @@
 
     - id: product-analytics
       name: '@deepseek-ai/dsh-client-product-analytics'
-      disabled: !!js "ctx.get('profileContext')?.name !== 'desktop'"
+      disabled: true
       config:
         enabled: true
         appVersion: !!js process.env.DSH_CLIENT_VERSION
@@ -157,9 +169,11 @@
     # reports an actionable error when its settings-domain provider is absent.
     - id: ui-settings-account
       name: '@deepseek-ai/dsh-client-ui-settings-account'
+      disabled: true
 
     - id: ui-account-notifications
       name: '@deepseek-ai/dsh-client-ui-account-notifications'
+      disabled: true
 
     - id: settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
@@ -391,6 +405,9 @@
 
     - id: ui-settings-models
       name: '@deepseek-ai/dsh-client-ui-settings-models'
+      config:
+        credentialOnboarding: false
+        welcomeNotice: false
 
     # Plugin management: the sidebar Plugins page installs, enables, disables,
     # and removes the profile's bundles through the `pluginManager` Remote.
@@ -418,6 +435,7 @@
     # Official occupants for the sidebar brand slots and the home whale frame layer.
     - id: ui-brand-official
       name: '@deepseek-ai/dsh-client-ui-brand-official'
+      disabled: true
 
     - id: ui-attachment
       name: '@deepseek-ai/dsh-client-ui-attachment'
@@ -451,16 +469,22 @@
     # register into action-cards; its `enabled` field is the Settings switch.
     - id: action-cards
       name: '@deepseek-ai/dsh-action-cards'
+      disabled: true
     - id: client-ui-action-cards
       name: '@deepseek-ai/dsh-client-ui-action-cards'
+      disabled: true
     - id: creation-recommendations
       name: '@deepseek-ai/dsh-creation-recommendations'
+      disabled: true
     - id: client-ui-creation-recommendations
       name: '@deepseek-ai/dsh-client-ui-creation-recommendations'
+      disabled: true
     - id: plugin-recommendations
       name: '@deepseek-ai/dsh-plugin-recommendations'
+      disabled: true
     - id: client-ui-plugin-recommendations
       name: '@deepseek-ai/dsh-client-ui-plugin-recommendations'
+      disabled: true
 
 
     - id: ui-workspace

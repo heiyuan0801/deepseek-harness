@@ -1,14 +1,15 @@
-/** Host Loader entry declaring the Models credential-onboarding choice; onboarding belongs to the Client. */
+/** Host Loader entry for Models settings onboarding options. */
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { ModelsConfig } from './types.ts'
 
-/** Credential-onboarding choice synced to the browser. */
+/** Onboarding choices synced to the browser. */
 export type Config = ModelsConfig
 
-/** Credential-onboarding choice synced to the browser. */
+/** Onboarding choices synced to the browser. */
 export const Config = z.object({
   credentialOnboarding: z.boolean().default(true).volatile(),
+  welcomeNotice: z.boolean().default(true).volatile(),
 })
 
 /**

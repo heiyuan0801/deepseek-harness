@@ -28,6 +28,7 @@
     // not declaration path aliases, keep each package/vendor source compiled
     // under its own tsconfig boundary.
     "paths": {
+      "dsh-super-kanban": ["./packages/experimental/super-kanban/src/index.mjs"],
       "@deepseek-ai/dsh-desktop-publisher/*": ["./apps/desktop-publisher/src/*"],
       "@deepseek-ai/dsh-client-script-realm": ["./packages/client/script-realm/src/index.ts"],
       "@deepseek-ai/dsh-client-script-realm/client": ["./packages/client/script-realm/src/client/index.ts"],
@@ -436,6 +437,7 @@
       "@deepseek-ai/dsh-client-ui-settings-shell": ["./packages/client/ui-settings-shell/src"],
       "@deepseek-ai/dsh-cua/client": ["./packages/experimental/cua/src/client/index.ts"],
       "@deepseek-ai/dsh-timeline/client": ["./packages/experimental/timeline/src/client/index.ts"],
+      "@deepseek-ai/dsh-weilai/client": ["./packages/experimental/weilai/src/client/index.ts"],
       "@deepseek-ai/dsh-cua/types": ["./packages/experimental/cua/src/remote-types.ts"],
       "@deepseek-ai/dsh-client-ui-settings-agent-loop": ["./packages/client/ui-settings-agent-loop/src"],
       "@deepseek-ai/dsh-client-ui-settings-session-log": ["./packages/client/ui-settings-session-log/src"],
@@ -765,6 +767,7 @@
       "@deepseek-ai/dsh-webhook": ["./packages/experimental/webhook/src"],
       "@deepseek-ai/dsh-webhook-github": ["./packages/experimental/webhook-github/src"],
       "@deepseek-ai/dsh-wecom": ["./packages/connector/wecom/src"],
+      "@deepseek-ai/dsh-weilai": ["./packages/experimental/weilai/src"],
       "@deepseek-ai/dsh-win32-process": ["./packages/subprocess/win32-process/src"],
       "@deepseek-ai/dsh-workflow": ["./packages/workflow/workflow/src"],
       "@deepseek-ai/dsh-workflow-ptc": ["./packages/workflow/workflow-ptc/src"],

@@ -205,6 +205,8 @@
     "@deepseek-ai/dsh-tool-workflow": "workspace:*",
     "@deepseek-ai/dsh-tool-workspace-dependencies": "workspace:*",
     "@deepseek-ai/dsh-web-frontend": "workspace:*",
+    "@deepseek-ai/dsh-weilai": "workspace:*",
+    "@deepseek-ai/dsh-super-kanban": "workspace:*",
     "@deepseek-ai/dsh-workflow-ptc": "workspace:*",
     "@deepseek-ai/dsh-workspace": "workspace:*",
     "@deepseek-ai/dsh-workspace-changes": "workspace:*",

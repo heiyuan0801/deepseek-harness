@@ -11,7 +11,8 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent powered by the {{model}} model.
+              prefix: >-
+                You are WeiLai, an AI coding and desktop assistant powered by WeiLai.Chat using the {{model}} model. Reply naturally and concisely in the user's language; respond briefly to simple greetings without listing capabilities.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/weilai/README.md
+/:
+  en: ce783db59fc89d35
+  zh: 9ecde957d2631204
+/weilai-chat:
+  en: 95667423c3214a9f
+  zh: be29170afe7cbb83
+/weilai-chat/summary:
+  en: 45fb2154dffe66e4
+  zh: f278a1975cfc5843
+/weilai-chat/use-this-package:
+  en: 2cc3fc9ae4eb0e81
+  zh: 985ebf186c70ebb6
+/weilai-chat/understand-the-implementation:
+  en: 4375aab589138bcd
+  zh: 99522d27e3aff091
+/weilai-chat/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/weilai-chat/model-experience/image-generation-and-editing-tools:
+  en: 108f159e4d287434
+  zh: db776a9f9140257a
+/weilai-chat/model-experience/image-generation-and-editing-tools/what-the-model-sees:
+  en: 867cd63ac11e9551
+  zh: 66c6abef26b150e2
+/weilai-chat/model-experience/image-generation-and-editing-tools/token-effect:
+  en: b43d7032b8b3676c
+  zh: d84406a66be63320
+/weilai-chat/model-experience/image-generation-and-editing-tools/kv-cache-effect:
+  en: 672a238fba0677b4
+  zh: f8c55e391034edb0
+/weilai-chat/known-limitations-and-deferred-work:
+  en: 49ab1142a58a4e61
+  zh: cd49cb29c16a7f34

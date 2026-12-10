@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for guide.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/upgrade-guide/v0.2.3-alpha.4/weilai-web-default/guide.md
+/:
+  en: 66787330b797e1b6
+  zh: c8dec8224a85f833
+/sign-in-to-weilai-chat-on-the-web-profile:
+  en: fc37997c2cabe432
+  zh: 1b6ae36c432ab0e0
+/sign-in-to-weilai-chat-on-the-web-profile/change:
+  en: e5398ba19d16b688
+  zh: aa8a20a5cafe46bd
+/sign-in-to-weilai-chat-on-the-web-profile/migration:
+  en: 8d8bac8cd862189f
+  zh: fed291b8f54e4deb

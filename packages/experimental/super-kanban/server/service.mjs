@@ -1,0 +1,4559 @@
+import { buildV2Context, mapTurnEndKind, sessionContextFromMeta } from "./session-task-read.mjs";
+import { createBoardResponse } from "./board-response.mjs";
+import { createIdeaCommands } from "./ideas.mjs";
+import { createSseHub } from "./sse.mjs";
+import { aiRouteFailureMessage, createAiRouteController } from "./ai-route.mjs";
+import { buildContinuePrompt } from "./continue-prompt.mjs";
+import {
+  mergeKeyFacts,
+  mergeSubtasks,
+  mergeArtifacts,
+  mergeTaskEvidence,
+  refreshSessionEvidenceCounts,
+  progressFromSubtasks,
+  trustedUnfinishedSubtasks,
+  keepInProgressForUnfinishedUserWork,
+  closeSubtasksForDoneTask,
+  reopenIfSubtasksUnfinished,
+  syncProgressFromSubtasks,
+  goalObjectFor,
+  syncGoalStatus,
+  sessionPlaceholderTitle,
+  clippedTitleVariants,
+  titlesAlign,
+  isSourceSessionForTask,
+  lastAppliedSessionTitle,
+  isAutoTrackedTitle,
+  canFollowSessionTitle,
+  canAnalysisUpdateTitle,
+  syncTaskTitleFromSession,
+  mergeTaskInto,
+  mergeTaskIssues,
+  setTaskAcceptanceCriteria,
+} from "./task-merge.mjs";
+import { createLocalSourceController, sameConnection } from "./local-source-commands.mjs";
+import messages from "../locales/en.mjs";
+import { createTranslator, currentLanguage, t, runWithLanguage } from "./i18n.mjs";
+import { localeFromRequest, localeFromSnapshot, profileNameFromContext, readStoredLocale } from "./locale.mjs";
+import { createTextProjection } from "./text-projection.mjs";
+
+const scanTranslators = {
+  zh: createTranslator(messages, "zh"),
+  en: createTranslator(messages, "en"),
+};
+/**
+ * Super Kanban — host service.
+ *
+ * Orchestrates the whole host half:
+ *   - session discovery + rules/LLM analysis on an automatic scan schedule
+ *   - merge policy (stable session↔task binding, locked fields, history)
+ *   - persistence (state.json / sessions-cache.json)
+ *   - the HTTP surface consumed by client.js (contract: docs/CONTRACT.md)
+ *
+ * Module boundaries: sessions.mjs = read-only session parsing; analyzer-*.mjs =
+ * the two analysis engines; store.mjs = persistence + migrations; http.mjs =
+ * protocol/payload helpers; auth.mjs = owner admission; titles.mjs = merge
+ * scoring. This file owns board state + orchestration only.
+ *
+ * Public surface (also the contract with index.mjs):
+ *   createKanbanService({ ctx }) -> { handle(req,res,{route,url,method}), start(), stop() }
+ */
+import fs from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
+import { homedir } from "node:os";
+
+import { BACKUP_FILE_LIMIT, encodeBackupFile, FILE_DIGEST, readBackupFile } from "./backup-file.mjs";
+import { sourceKey } from "./source-records.mjs";
+import { previewLocalIndex } from "./local-sources.mjs";
+import { createScanTaskIndex } from "./scan-task-index.mjs";
+import { createSessionExclusionIndex, pageSessionExclusions } from "./session-exclusions.mjs";
+import { createSessionReadIndex, createSessionReadLane, MAX_SESSION_READS, selectSessionPage } from "./session-reads.mjs";
+import { createSessionSource, extractToolCallDetail, readScanSource, RECENT_WRITE_MS, SCAN_PARSE_WORKER_THRESHOLD } from "./sessions.mjs";
+import { analyzeSessionRules, isCasualConversation, normalizeAnalysis, STALE_SESSION_DAYS } from "./analyzer-rules.mjs";
+import { createLlmAnalyzer, selectPromptCandidates, PROMPT_POLISH_LIMIT } from "./analyzer-llm.mjs";
+import { badRequest, classifyError, clipText, conflict, decodeId, isStringArray, json, notFound, readBody } from "./http.mjs";
+import { titleMergeScore } from "./titles.mjs";
+import { detachedLinksForEdit, editRelation, issueKey, recoverTaskRelations, retirePendingBatchPeer } from "./task-relations.mjs";
+import { dateOnly, notesText, NOTES_LIMIT, PROJECT_NAME_LIMIT } from "./projects.mjs";
+import { createQuickChat } from "./quick-chat.mjs";
+import {
+  ACCEPTANCE_TEXT_LIMIT,
+  AI_CALLS_PER_SCAN_MAX,
+  AI_CALLS_PER_SCAN_MIN,
+  ARTIFACT_LIMIT,
+  createEmptyCache,
+  createStore,
+  DEFAULT_SETTINGS,
+  EVIDENCE_LIMIT,
+  EVIDENCE_QUOTE_LIMIT,
+  EVIDENCE_TEXT_LIMIT,
+  emptyScanState,
+  GOAL_TEXT_LIMIT,
+  ISSUE_LIMIT,
+  ISSUE_TEXT_LIMIT,
+  KEYFACT_LIMIT,
+  KEYFACT_TEXT_LIMIT,
+  MILESTONE_LIMIT,
+  MANUAL_SUBTASK_LIMIT,
+  isUserSubtask,
+  newManualTaskId,
+  NEXTSTEP_LIMIT,
+  NEXTSTEP_TEXT_LIMIT,
+  normalizeAiRoutePair,
+  normalizeSettingsPatch,
+  positiveSeqOrNull,
+  pushHistory,
+  REVIEW_KINDS,
+  REVIEW_SEEN_LIMIT,
+  rolloverUsage,
+  shortId,
+  stableTaskId,
+  SUBTASK_LIMIT,
+  SUBTASK_TEXT_LIMIT,
+  TASK_BATCH_LIMIT,
+  RECOVERY_LIMIT,
+  canRecoverTask,
+  TAG_LIMIT,
+  TAG_TEXT_LIMIT,
+  TITLE_TEXT_LIMIT,
+  truncateTask,
+} from "./store.mjs";
+
+const DAY = 86_400_000;
+const MAX_AI_CONCURRENCY = 2;
+const MAX_SESSIONS_PER_TASK = 12;
+const MIN_AI_INTERVAL_MS = 180_000; // v2: same-session re-analysis cooldown
+/** v3 AI-phase guards (code constants, not user settings). */
+const AI_SCAN_MAX_MS = 600_000; // 10 min wall clock for the whole AI stage
+const AI_ERROR_COOLDOWN_MS = 300_000; // 5 min cooldown for sessions whose analysis failed
+const AI_CATALOG_TTL_MS = 30_000; // GET /ai/models cache
+const AI_CATALOG_TIMEOUT_MS = 12_000; // GET /ai/models and fallback-catalog timeout
+const FIELD_NAMES = ["title", "goal", "status", "progress", "priority", "tags", "issues", "nextSteps", "milestones"];
+const LOCKABLE_FIELDS = [...FIELD_NAMES, "keyFacts", "subtasks", "artifacts", "goalObject"];
+// Audited synchronous edits: only the addressed task (and board metadata/order)
+// may change. New, relational, batch, scan and restore operations default to a full draft.
+const SINGLE_TASK_EDITS = new Set([
+  "task.update", "task.accept", "task.acknowledgeReview", "task.move", "task.archive", "task.pin",
+  "task.issue", "task.unlock", "task.toggleSubtask", "task.addSubtask", "task.removeSubtask",
+]);
+const STATUSES = ["backlog", "in_progress", "blocked", "done"];
+/** Chinese labels for generated prompt text (users read the prompt, not the raw key). */
+const STATUS_LABELS = {
+  get backlog() { return t("待办"); },
+  get in_progress() { return t("进行中"); },
+  get blocked() { return t("受阻"); },
+  get done() { return t("已完成"); },
+};
+const PRIORITIES = ["P0", "P1", "P2", "P3"];
+const SSE_HEARTBEAT_MS = 15_000;
+const SSE_MAX_CLIENTS = 32;
+/** Drop an SSE client whose unread socket buffer exceeds this (backpressure). */
+const SSE_MAX_BUFFER_BYTES = 1024 * 1024;
+const TURN_SETTLE_MS = 2000;
+const TURN_SCAN_MAX_WAIT_MS = 10_000;
+const TURN_SCAN_MIN_INTERVAL_MS = 15_000;
+// A finished turn first seen within this window counts as "just ended", so a
+// fresh install surfaces today's work without pinning every historical turn.
+const REVIEW_FRESH_MS = 10 * 60_000;
+const SCAN_SLICE_MS = 25;
+/** Bounded in-memory LRU for live tool/call events powering in-board approval details. */
+const RECENT_TOOL_CALLS_LIMIT = 200;
+
+function indexSessionChildren(pairs) {
+  const children = new Map();
+  for (const [childId, parentId] of pairs) {
+    if (!children.has(parentId)) children.set(parentId, []);
+    children.get(parentId).push(childId);
+  }
+  return children;
+}
+
+/* ------------------------------------------------------------------ */
+/* Service                                                             */
+/* ------------------------------------------------------------------ */
+
+export function createKanbanService({ ctx, aiScanMaxMs, aiCatalogTimeoutMs, localPreview = previewLocalIndex } = {}) {
+  const logger = ctx?.logger;
+  const dshHome = process.env.DSH_HOME || path.join(homedir(), ".dsh");
+  const boardResponses = { full: createBoardResponse(), summary: createBoardResponse() };
+  const textProjection = createTextProjection(dshHome, logger, { enabled: () => currentLanguage() === "en" });
+  const source = createSessionSource({ dshHome, logger });
+  const sessionReads = createSessionReadLane(dshHome);
+  const requestIndex = createSessionReadIndex({
+    discover: (signal) => sessionReads.read({ kind: "discover" }, signal),
+    apply: applySessionIndex,
+  });
+  const sessionReadClients = new Set();
+  // The analyzer resolves the DSH native llm service lazily from `ctx`; a host
+  // composition without one degrades AI analysis to the rules engine.
+  const analyzer = createLlmAnalyzer({ ctx, logger, reserveUnit: reserveAiUnit });
+  const store = createStore({ dshHome, logger });
+  let reportedLanguage = null;
+  let backupFileInFlight = false;
+  function resolveBoardLanguage() {
+    if (reportedLanguage) return reportedLanguage;
+    return localeFromSnapshot(ctx) || readStoredLocale(dshHome, profileNameFromContext(ctx)) || "zh";
+  }
+  /**
+   * Test seams only (production uses the module constants): the AI-phase wall
+   * clock and the model-catalog timeout.
+   */
+  const aiScanMaxMsValue = Number.isFinite(aiScanMaxMs) && aiScanMaxMs >= 0 ? aiScanMaxMs : AI_SCAN_MAX_MS;
+  const aiCatalogTimeoutMsValue =
+    Number.isFinite(aiCatalogTimeoutMs) && aiCatalogTimeoutMs > 0 ? aiCatalogTimeoutMs : AI_CATALOG_TIMEOUT_MS;
+
+  const exclusions = createSessionExclusionIndex();
+  const loaded = runWithLanguage(resolveBoardLanguage(), () => store.load());
+  let state = loaded.state;
+  const priorManualScan = state.scanHistory.find((entry) => entry.scan.manual)?.scan;
+  let lastManualScan = priorManualScan || (state.scan.manual && state.scan.finishedAt ? state.scan : null);
+  lastManualScan = lastManualScan ? { scan: lastManualScan, messages: null } : null;
+  let scanDetails = null;
+  let cache = loaded.cache;
+  let stopped = false;
+  state.usage = rolloverUsage(state.usage);
+  // Additive fields: hand-edited or older state files may not carry the ledgers.
+  if (!state.reviewSeen || typeof state.reviewSeen !== "object") state.reviewSeen = {};
+  if (!state.reviewDeferred || typeof state.reviewDeferred !== "object") state.reviewDeferred = {};
+
+  /** id -> SessionMeta (compact, includes workspace + last todo counts). */
+  let sessionsById = new Map();
+  /** parent session id -> child (subagent) session ids. */
+  let parentToChildren = indexSessionChildren(Object.entries(cache.sessions).flatMap(([id, entry]) => {
+    const meta = entry?.meta;
+    return meta?.parentSession && !meta.parseError ? [[id, meta.parentSession]] : [];
+  }));
+  /** `${sessionId}\0${callId}` -> live tool/call payload for instant approval previews. */
+  const recentToolCalls = new Map();
+  /** sessionId -> latest live working directory observed on session/event. */
+  const liveSessionCwd = new Map();
+
+  function rememberBounded(map, key, value, limit) {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  function rememberLiveCwd(sessionId, cwd) {
+    if (!sessionId || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
+    rememberBounded(liveSessionCwd, sessionId, cwd, RECENT_TOOL_CALLS_LIMIT);
+  }
+
+  function rememberLiveToolCall(sessionId, call) {
+    if (!sessionId || !call?.callId || !call?.name) return;
+    // Normalize & clip before caching so large file writes never bloat memory.
+    const detail = extractToolCallDetail(call);
+    if (!detail) return;
+    rememberBounded(recentToolCalls, `${sessionId}\0${detail.callId || call.callId}`, detail, RECENT_TOOL_CALLS_LIMIT);
+  }
+
+  let scanPromise = null;
+  let scanModelAbort = null;
+  let scanMessages = null;
+  let scanHasConclusion = false;
+  let scanCancel = false;
+  let scanAbort = null;
+  /**
+   * Single in-process AI mutex. `task.analyze` / `task.polishPrompt` and scans
+   * share ONE analyzer instance (budget, transport, retries), so overlapping them
+   * would let the two flows reset each other's budget and corrupt usage/session
+   * accounting. Explicit AI commands own this flag; scans are refused while it is
+   * set (and auto scans silently retry on their next tick).
+   */
+  let aiBusy = false;
+  let explicitAiAbort = null;
+  let lastAiBusySkipLoggedAt = 0;
+  let startupTimer = null;
+  let autoTimer = null;
+  let turnScanSettledAt = 0;
+  let turnScanDeadline = 0;
+  let lastScanStartedAt = 0;
+  let offSessionEvents = null;
+  let saveTimer = null;
+  let queuedStateSave = false;
+  let storageFailed = loaded.stateWriteBlocked;
+  let scanDigestBytes = []; // digest byte sizes of the current scan (usage.lastScan.digestBytesAvg)
+  let scanRetiredMaintenanceCards = 0;
+  let scanUsageRecorded = { calls: 0, attempts: 0, tokens: 0 };
+
+  /** Host loggers are external code: a broken logger must never break the board. */
+  function logInfo(message) {
+    try {
+      logger?.info?.(message);
+    } catch {
+      /* ignore logger failures */
+    }
+  }
+  function logWarn(message) {
+    try {
+      logger?.warn?.(message);
+    } catch {
+      /* ignore logger failures */
+    }
+  }
+
+  /* --------------------- AI: route + catalog helpers ------------------ */
+
+  const aiRoute = createAiRouteController({
+    ctx,
+    getSettings: () => state.settings,
+    logWarn,
+    catalogTimeoutMs: aiCatalogTimeoutMsValue,
+    catalogTtlMs: AI_CATALOG_TTL_MS,
+  });
+  const { llmService, defaultModelSelection, aiSelection, resolveAiRoute, getAiCatalog, invalidateAiCatalog } = aiRoute;
+  const quickChat = createQuickChat({ llmService, resolveAiRoute });
+
+  const sseHub = createSseHub({
+    getScanState: () => state.scan,
+    getTaskCount: () => state.tasks.length,
+    maxClients: SSE_MAX_CLIENTS,
+    heartbeatMs: SSE_HEARTBEAT_MS,
+    maxBufferBytes: SSE_MAX_BUFFER_BYTES,
+  });
+  const { broadcast, emitChanged, broadcastScan, handleSse } = sseHub;
+
+  /** Snapshot of the analyzer budget (call/attempt accounting; never throws). */
+  function readAnalyzerBudget() {
+    try {
+      const budget = typeof analyzer.getBudget === "function" ? analyzer.getBudget() : null;
+      return {
+        calls: Math.max(0, Number(budget?.calls) || 0),
+        attempts: Math.max(0, Number(budget?.attempts) || 0),
+        tokens: Math.max(0, Number(budget?.tokens) || 0),
+      };
+    } catch {
+      return { calls: 0, attempts: 0, tokens: 0 };
+    }
+  }
+
+  /** Record a failed analysis so the session cools down before the next try. */
+  function aiRouteKey(route) { return JSON.stringify([route.provider, route.model]); }
+
+  function markAiError(meta, route) {
+    const entry = cache.sessions[meta.id] || { sigKey: meta.sigKey, meta };
+    entry.meta = {
+      ...(entry.meta || meta),
+      llmError: "llm-failed",
+      aiErrorRoute: aiRouteKey(route),
+      aiErrorAt: new Date().toISOString(),
+    };
+    cache.sessions[meta.id] = entry;
+    sessionsById.set(meta.id, entry.meta);
+  }
+
+  /**
+   * Per-scan AI budget limit: "auto" is unbounded here (the daily remaining caps
+   * it), "fixed" is the sanitized `maxAiCallsPerScan`.
+   */
+  function perScanAiLimit() {
+    if (state.settings.aiBudgetMode !== "fixed") return Number.POSITIVE_INFINITY;
+    const value = Number(state.settings.maxAiCallsPerScan);
+    if (!Number.isFinite(value)) return DEFAULT_SETTINGS.maxAiCallsPerScan;
+    return Math.min(AI_CALLS_PER_SCAN_MAX, Math.max(AI_CALLS_PER_SCAN_MIN, Math.round(value)));
+  }
+
+  /** Deterministic AI order: never-analyzed debt > changed > recent activity > id. */
+  function compareAiJobs(a, b) {
+    if (Boolean(a.firstAnalysis) !== Boolean(b.firstAnalysis)) return a.firstAnalysis ? -1 : 1;
+    if (Boolean(a.changed) !== Boolean(b.changed)) return a.changed ? -1 : 1;
+    const byActivity = (b.meta.lastActivityAt || 0) - (a.meta.lastActivityAt || 0);
+    if (byActivity !== 0) return byActivity;
+    return String(a.meta.id).localeCompare(String(b.meta.id));
+  }
+
+  /**
+   * Claim the shared AI mutex for one explicit command.
+   * Throws before any budget/usage bookkeeping starts; the caller must release
+   * it in a `finally` so every return/throw path frees it. `stopped` maps to 503
+   * through the shared http.classifyError.
+   */
+  function acquireAiTask() {
+    if (stopped) throw Object.assign(new Error(t("服务已停止")), { code: "stopped" });
+    if (loaded.stateWriteBlocked) throw Object.assign(new Error(t("无法读取看板存储，请检查后重启 DSH")), { code: "storage-unavailable" });
+    if (scanPromise) throw conflict(t("扫描进行中，请稍后再试"));
+    if (aiBusy) throw conflict(t("其他 AI 任务进行中，请稍后再试"));
+    aiBusy = true;
+    explicitAiAbort = new AbortController();
+    return explicitAiAbort.signal;
+  }
+
+  function releaseAiTask() {
+    aiBusy = false;
+    explicitAiAbort = null;
+  }
+
+  /** Keep the display text available to both languages without relabeling the scan's generated data. */
+  function setScanMessage(render) {
+    const localized = { zh: render(scanTranslators.zh), en: render(scanTranslators.en) };
+    state.scan.message = localized[currentLanguage()];
+    scanMessages = { startedAt: state.scan.startedAt, original: state.scan.message, localized };
+  }
+
+  /** Compose the human-readable scan conclusion (the host owns scan.message). */
+  function buildScanMessage(t, {
+    lowValueSkipped = 0,
+    unavailableRoute = null,
+    aiDeferredReason = null,
+    aiBudget = 0,
+    aiPending = 0,
+    aiFailureCount = 0,
+  } = {}) {
+    const failures = state.scan.sessionReadFailures + state.scan.applyFailures;
+    const sourceIssues = state.scan.externalSourceIssues;
+    const parts = [failures
+      ? t("扫描部分完成：{0} 个会话未失败 · {1} 个失败", [Math.max(0, state.scan.processed - failures), failures])
+      : sourceIssues.length
+        ? t("扫描部分完成：{0}/{1} 个会话", [state.scan.processed, state.scan.total])
+        : t("扫描完成：{0}/{1} 个会话", [state.scan.processed, state.scan.total])];
+    if (sourceIssues.length) {
+      const count = (status) => sourceIssues.reduce((n, issue) => n + (issue.status === status ? issue.count : 0), 0);
+      parts.push(t("外部来源未全部刷新：{0} 个失败，{1} 个待重试", [count("failed"), count("deferred")]));
+    }
+    const usedAfter = state.usage.budgetUsed;
+    const dailyLimit = Number(state.settings.dailyAiCallLimit) || DEFAULT_SETTINGS.dailyAiCallLimit;
+    const pending = Math.max(0, Math.round(Number(aiPending) || 0));
+    if (state.scan.aiCalls > 0) parts.push(t("AI {0} 次/{1} tokens", [state.scan.aiCalls, state.scan.tokens]));
+    else if (state.settings.aiEnabled && !state.scan.aiBudgetUsed) parts.push(t("本次无 AI 调用"));
+    if (lowValueSkipped > 0) parts.push(t("低价值跳过 {0}", [lowValueSkipped]));
+    if (state.scan.sessionReadFailures > 0) parts.push(t("{0} 个会话读取失败", [state.scan.sessionReadFailures]));
+    if (state.scan.applyFailures > 0) parts.push(t("{0} 个会话未能更新任务", [state.scan.applyFailures]));
+    if (state.scan.conversationSkipped > 0) parts.push(t("跳过 {0} 个闲聊会话", [state.scan.conversationSkipped]));
+    if (unavailableRoute) parts.push(aiRouteFailureMessage(unavailableRoute, t));
+    if (aiDeferredReason === "daily") {
+      parts.push(t("今日 AI 预算已用完（{0}/{1}）", [usedAfter, dailyLimit]));
+      if (pending > 0) parts.push(t("剩余 {0} 个会话明日继续（本次其余仅规则）", [pending]));
+    } else if (aiDeferredReason === "time") {
+      parts.push(t("本次 AI 阶段已达 10 分钟上限"));
+      if (pending > 0) parts.push(t("剩余 {0} 个会话下次扫描继续", [pending]));
+    } else if (aiDeferredReason === "settings") {
+      parts.push(t("研判设置已更新，剩余会话使用本地规则"));
+    } else if (aiDeferredReason === "storage") {
+      parts.push(t("无法保存或读取 AI 额度记录，剩余会话使用本地规则。请检查本地存储后重试。"));
+    } else if (aiDeferredReason === "budget") {
+      parts.push(t("本次 AI 预算已用完（{0} 次）其余仅规则", [Math.max(0, Math.round(Number(aiBudget) || 0))]));
+      if (pending > 0) parts.push(t("剩余 {0} 个会话下次扫描继续", [pending]));
+    } else if (pending > 0) {
+      parts.push(t("剩余 {0} 个会话下次扫描继续", [pending]));
+    }
+    if (aiFailureCount > 0) parts.push(t("{0} 个会话研判失败{1}", [aiFailureCount, aiDeferredReason === "daily" ? "" : t("，5 分钟后重试")]));
+    const summary = parts.join(" · ");
+    return state.scan.historicalSkipped ? summary + t(" · 跳过 {0} 个历史会话", [state.scan.historicalSkipped]) : summary;
+  }
+
+  for (const diagnostic of loaded.diagnostics) {
+    logWarn(`[super-kanban] store: ${diagnostic.kind}: ${diagnostic.message}`);
+  }
+  logInfo(
+    `[super-kanban] host ready · tasks=${state.tasks.length} · sessions cached=${Object.keys(cache.sessions).length}`,
+  );
+
+  /* ------------------------------ persistence ---------------------- */
+
+  function persistState(options) {
+    try {
+      store.saveState(state, options);
+      storageFailed = false;
+      return true;
+    } catch (error) {
+      storageFailed = true;
+      logWarn(`[super-kanban] state write failed (${error?.code || "unknown"})`);
+      return false;
+    }
+  }
+
+  /** Synchronous commit boundary: publish changes only after the atomic write. */
+  function commitState(change, reason = "task", { skipTaskTruncation = false, singleTaskId } = {}) {
+    if (loaded.stateWriteBlocked) throw Object.assign(new Error(t("无法读取看板存储，请检查后重启 DSH")), { code: "storage-unavailable" });
+    const previous = state;
+    let saveOptions = skipTaskTruncation ? { dirtyTasks: [] } : undefined;
+    if (typeof singleTaskId === "string" && !scanPromise && !aiBusy && !saveTimer && !storageFailed) {
+      const index = previous.tasks.findIndex((task) => task.id === singleTaskId);
+      if (index < 0) throw notFound("task-not-found");
+      // Keep unrelated normalized cards by reference, but isolate board order,
+      // review ledgers and all other metadata until the write succeeds.
+      const draft = structuredClone({ ...previous, tasks: [] });
+      draft.tasks = previous.tasks.slice();
+      const task = structuredClone(previous.tasks[index]);
+      draft.tasks[index] = task;
+      saveOptions = { dirtyTasks: [task] };
+      state = draft;
+    } else {
+      // Other commands, pending background work and storage retries may touch
+      // several cards. Keep the original full transaction boundary for these.
+      state = structuredClone(previous);
+    }
+    try {
+      const result = change();
+      if (!persistState(saveOptions)) {
+        throw Object.assign(new Error(t("无法保存看板，请检查存储后重试")), { code: "storage-unavailable" });
+      }
+      emitChanged(reason, reason === "task" ? 1 : 0);
+      return result;
+    } catch (error) {
+      state = previous;
+      throw error;
+    }
+  }
+
+  function decodeBackup(payload) {
+    try {
+      const raw = payload.restorePointId ? store.readRestorePoint(payload.restorePointId) : payload.backup?.state;
+      const restored = store.readBackup(raw);
+      const hasIdeas = Object.hasOwn(raw, "ideas");
+      if (!hasIdeas) restored.ideas = structuredClone(state.ideas);
+      const hash = payload[FILE_DIGEST] || createHash("sha256").update(JSON.stringify(raw)).digest("hex");
+      return { restored, hash, hasIdeas };
+    } catch (error) {
+      throw badRequest(payload.restorePointId ? t("无法读取该恢复点，请刷新后重试") : error.message);
+    }
+  }
+
+  /** Portable files carry cards, not the host's review history. Reuse local
+   * watermarks only for the same native source AND the same review-owning
+   * card incarnation. A local restore point instead carries its own history. */
+  function retainLocalReviewWatermarks(restored) {
+    restored.reviewSeen = Object.create(null);
+    restored.reviewDeferred = Object.create(null);
+    const currentOwners = createScanTaskIndex(() => state.tasks);
+    const restoredOwners = createScanTaskIndex(() => restored.tasks);
+    const ids = new Set([...Object.keys(state.reviewSeen), ...Object.keys(state.reviewDeferred)]);
+    for (const sid of ids) {
+      const current = currentOwners.reviewOwner(sid);
+      const incoming = restoredOwners.reviewOwner(sid);
+      if (!current || !incoming || current.id !== incoming.id || typeof current.createdAt !== "string" ||
+          !Number.isFinite(Date.parse(current.createdAt)) || current.createdAt !== incoming.createdAt) continue;
+
+      // "Seen" includes turns merely surfaced, not necessarily acknowledged.
+      // Leave an outstanding local turn eligible when restoring an older file.
+      const pending = current.review?.sessionId === sid ? current.review : null;
+      const seen = Number(state.reviewSeen[sid]) || 0;
+      const watermark = pending ? Math.min(seen, Number(pending.seq) - 1) : seen;
+      if (watermark > 0) restored.reviewSeen[sid] = watermark;
+      if (!pending && Object.hasOwn(state.reviewDeferred, sid)) restored.reviewDeferred[sid] = state.reviewDeferred[sid];
+    }
+  }
+
+  function rebuildableTasks() {
+    const protectedIds = new Set(state.tasks.filter((task) => task.origin !== "auto" || task.pinned || task.archived ||
+      task.completionBasis === "user" || task.lockedFields?.length || task.externalRefs?.length || task.localFiles?.length ||
+      task.notes || task.acceptanceCriteria || task.dueDate || task.subtasks?.some(isUserSubtask) ||
+      task.issues?.some((item) => item.source === "manual") || task.history?.some((entry) => entry.by === "user") ||
+      task.sessions?.some((entry) => entry.linkedByUser) || task.relations?.length).map((task) => task.id));
+    const relatedIds = new Set(state.tasks.flatMap((task) => (task.relations || []).map((relation) => relation.taskId)));
+    for (const entry of state.recovery) {
+      if (entry.beforeTarget?.id) relatedIds.add(entry.beforeTarget.id);
+      for (const relation of entry.task?.relations || []) relatedIds.add(relation.taskId);
+    }
+    return state.tasks.filter((task) => !protectedIds.has(task.id) && !relatedIds.has(task.id));
+  }
+
+  function assertStatusEditable(task) {
+    if (task.archived) throw conflict(t("请先恢复归档任务再更改状态"));
+  }
+
+  function assertTaskCompletable(task) {
+    if (task.subtasks?.some((item) => !item.done)) throw conflict(t("任务还有未完成的子任务，请先处理再完成"));
+  }
+
+  function touchTask(task, after = 0) {
+    task.updatedAt = new Date(Math.max(Date.now(), (Date.parse(task.updatedAt) || 0) + 1, after + 1)).toISOString();
+  }
+
+  function touchRecoveredTask(task, recovery, after) {
+    const previous = task.updatedAt;
+    touchTask(task, after);
+    if (typeof previous !== "string" || !previous) return;
+    for (const entry of recovery) {
+      if (entry.kind === "merge" && entry.beforeTarget?.id === task.id && entry.targetUpdatedAt === previous) {
+        entry.targetUpdatedAt = task.updatedAt;
+      }
+    }
+  }
+
+  function persistCache() {
+    try {
+      store.saveCache(cache);
+      return true;
+    } catch (error) {
+      logWarn(`[super-kanban] failed to save session cache: ${String(error?.message || error)}`);
+      return false;
+    }
+  }
+
+  /** Persist state at most every few seconds during a long scan. */
+  function schedulePersist() {
+    if (stopped) return;
+    queuedStateSave = true;
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      const writeState = queuedStateSave;
+      queuedStateSave = false;
+      if (!writeState || persistState()) persistCache();
+    }, 2000);
+  }
+
+  /* ------------------------------ derived state -------------------- */
+
+  function workspaceById(id) {
+    return state.workspaces.find((workspace) => workspace.id === id) || null;
+  }
+
+  function boardWorkspaces() {
+    const registry = source.readWorkspaceRegistry();
+    if (registry.diagnostics.length) return state.workspaces;
+    const cached = new Map(state.workspaces.map((workspace) => [workspace.id, workspace]));
+    const excluded = new Set(state.settings.excludeWorkspaces);
+    const current = registry.workspaces.map((workspace) => ({
+      id: workspace.id, title: workspace.title, path: workspace.path, source: workspace.source,
+      sessionCount: cached.get(workspace.id)?.sessionCount ?? workspace.sessionIds.length,
+      lastActivityAt: cached.get(workspace.id)?.lastActivityAt ?? 0,
+      included: !excluded.has(workspace.id),
+    }));
+    const registered = new Set(current.map((workspace) => workspace.id));
+    return [...current, ...state.workspaces.filter((workspace) => workspace.source === "discovered" && !registered.has(workspace.id))];
+  }
+
+  function computeStats() {
+    const active = state.tasks.filter((task) => !task.archived);
+    const byStatus = { backlog: 0, in_progress: 0, blocked: 0, done: 0 };
+    let progressSum = 0;
+    let progressCount = 0;
+    let issues = 0;
+    let aiAnalyzed = 0;
+    for (const task of active) {
+      if (byStatus[task.status] !== undefined) byStatus[task.status] += 1;
+      if (Number.isFinite(task.progress)) {
+        progressSum += task.progress;
+        progressCount += 1;
+      }
+      issues += Array.isArray(task.issues) ? task.issues.length : 0;
+      if (task.ai && task.ai.analyzedAt) aiAnalyzed += 1;
+    }
+    const total = state.tasks.length;
+    const archived = total - active.length;
+    const now = Date.now();
+    let activeSessions = 0;
+    for (const entry of Object.values(cache.sessions)) {
+      if (entry?.meta?.lastActivityAt && now - entry.meta.lastActivityAt < DAY) activeSessions += 1;
+    }
+    return {
+      total,
+      archived,
+      byStatus,
+      doneRate: active.length > 0 ? Math.round((byStatus.done / active.length) * 100) / 100 : 0,
+      activeSessions,
+      avgProgress: progressCount > 0 ? Math.round(progressSum / progressCount) : 0,
+      aiAnalyzed,
+      issues,
+    };
+  }
+
+  function computeActivity(days = 14) {
+    const counts = new Map();
+    const now = Date.now();
+    for (let offset = days - 1; offset >= 0; offset -= 1) {
+      counts.set(new Date(now - offset * DAY).toISOString().slice(0, 10), 0);
+    }
+    for (const entry of Object.values(cache.sessions)) {
+      const activity = entry?.meta?.activity;
+      if (!activity) continue;
+      for (const [day, count] of Object.entries(activity)) {
+        if (counts.has(day)) counts.set(day, counts.get(day) + count);
+      }
+    }
+    return [...counts.entries()].map(([day, count]) => ({ day, count }));
+  }
+
+  function computeWorkspaces(discoveryWorkspaces = null, sessions = null) {
+    const metas = sessions || [...sessionsById.values()];
+    const lastActivity = new Map();
+    const mainSessionCounts = new Map();
+    for (const meta of metas) {
+      if (!meta.workspaceId) continue;
+      const previous = lastActivity.get(meta.workspaceId) || 0;
+      lastActivity.set(meta.workspaceId, Math.max(previous, meta.lastActivityAt || 0));
+      if (meta.origin === "main") mainSessionCounts.set(meta.workspaceId, (mainSessionCounts.get(meta.workspaceId) || 0) + 1);
+    }
+    const base = discoveryWorkspaces || state.workspaces;
+    const excluded = new Set(state.settings.excludeWorkspaces || []);
+    return base.map((workspace) => ({
+      id: workspace.id,
+      title: workspace.title,
+      path: workspace.path,
+      sessionCount:
+        discoveryWorkspaces && sessions
+          ? mainSessionCounts.get(workspace.id) || 0
+          : workspace.sessionCount || 0,
+      included: !excluded.has(workspace.id),
+      lastActivityAt: lastActivity.get(workspace.id) || workspace.lastActivityAt || 0,
+      source: workspace.source || "registry",
+    }));
+  }
+
+  function fileWriteOverlaps() {
+    const now = Date.now();
+    const cutoff = now - RECENT_WRITE_MS;
+    const ids = new Set();
+    for (const task of state.tasks) {
+      if (task.archived) continue;
+      if (task.primarySessionId) ids.add(task.primarySessionId);
+      for (const session of task.sessions || []) if (session?.id) ids.add(session.id);
+    }
+    const groups = new Map();
+    for (const id of ids) {
+      const meta = cache.sessions[id]?.meta;
+      if (meta?.parseError || !meta?.hasOpenTurn || !Array.isArray(meta.recentWrites)) continue;
+      for (const write of meta.recentWrites) {
+        if (!write?.key || !write.path || !Number.isFinite(write.at) || write.at < cutoff || write.at > now) continue;
+        if (!groups.has(write.key)) groups.set(write.key, { path: write.path, sessions: [] });
+        groups.get(write.key).sessions.push({ id, at: write.at, seq: write.seq });
+      }
+    }
+    return [...groups.values()].filter((group) => group.sessions.length > 1).slice(0, 100);
+  }
+
+  function localizedScan(scan, messages, projection = textProjection) {
+    const hasCurrentText = messages && messages.startedAt === scan.startedAt && messages.original === scan.message;
+    return {
+      ...scan,
+      message: scan.state === "idle" && !scan.startedAt ? t("等待首次扫描")
+        : hasCurrentText ? messages.localized[currentLanguage()] : projection.text(scan.message),
+    };
+  }
+
+  function boardMetadata(projection = textProjection, summary = false) {
+    return {
+      ok: true,
+      capabilities: { projectCreateReceipts: true },
+      projects: state.projects,
+      ideas: state.ideas,
+      localSources: localSources.metadataSources(),
+      writeOverlaps: fileWriteOverlaps(),
+      storage: { writable: !storageFailed, savedAt: state.savedAt, requiresRestart: loaded.stateWriteBlocked },
+      maintenance: {
+        backupFileMaxBytes: BACKUP_FILE_LIMIT,
+        resetCount: rebuildableTasks().length,
+        recovery: state.recovery.map((entry) => ({ id: entry.task.id, title: projection.text(entry.task.title), at: entry.at, kind: entry.kind })),
+        ...(summary ? { ignoredSessionCount: state.ignoredSessions.length } :
+          { ignoredSessions: state.ignoredSessions.map((id) => ({ id, title: metaForSessionId(id)?.title || id })) }),
+        parseFailures: Object.values(cache.sessions).filter((entry) => entry?.meta?.parseError).length,
+      },
+      stats: computeStats(),
+      activity: state.activity,
+      workspaces: boardWorkspaces(),
+      scan: localizedScan(state.scan, scanMessages, projection),
+      lastManualScan: lastManualScan ? localizedScan(lastManualScan.scan, lastManualScan.messages, projection) : null,
+      settings: state.settings,
+      aiRoute: resolveAiRoute(),
+      usage: rolloverUsage(state.usage),
+    };
+  }
+
+  /* --------------------------- v2 helpers -------------------------- */
+
+  function markUserEdited(task) {
+    if (task && task.origin === "auto") task.origin = "auto+edited";
+  }
+
+  function validSessionId(value) {
+    return typeof value === "string" && value.length > 0 && value.length <= 200 && !/[/\\\0]/.test(value);
+  }
+
+  /** Keep deterministic v2 fields fresh without touching AI verdicts. */
+  function refreshTaskDeterministic(task, meta, context) {
+    if (!task) return false;
+    let changed = false;
+    if (syncTaskTitleFromSession(task, meta)) changed = true;
+    const existingEntry = (task.sessions || []).find((session) => session.id === meta.id);
+    const nextEntryTitle = meta.title || sessionPlaceholderTitle(meta.id);
+    if (existingEntry && nextEntryTitle && existingEntry.title !== nextEntryTitle) changed = true;
+    const locked = new Set(task.lockedFields || []);
+    const previousSubtasks = JSON.stringify(task.subtasks || []);
+    const manual = (task.subtasks || []).filter(isUserSubtask);
+    const mergedSubtasks = mergeSubtasks((context?.subtasks || []), (task.subtasks || []).filter((s) => !isUserSubtask(s)), manual);
+    if (!locked.has("subtasks") && JSON.stringify(mergedSubtasks) !== previousSubtasks) {
+      task.subtasks = mergedSubtasks;
+      changed = true;
+    }
+    const artifacts = mergeArtifacts(context?.artifacts || [], task.artifacts || []);
+    if (!locked.has("artifacts") && JSON.stringify(artifacts) !== JSON.stringify(task.artifacts || [])) {
+      task.artifacts = artifacts;
+      changed = true;
+    }
+    if (context?.sessionContext && (!task.sessionContext || task.primarySessionId === meta.id)) {
+      const nextContext = { ...context.sessionContext };
+      if (JSON.stringify(nextContext) !== JSON.stringify(task.sessionContext)) {
+        task.sessionContext = nextContext;
+        changed = true;
+      }
+    }
+    const attention = task.acceptanceCriteria && context?.completionBasis && trustedUnfinishedSubtasks(task).length === 0
+      ? "acceptance" : context?.attention;
+    if (attention !== undefined && task.status !== "done" && task.attention !== attention) {
+      task.attention = attention;
+      changed = true;
+    }
+    if (
+      task.status === "done" &&
+      !locked.has("status") &&
+      (context?.attention || (task.completionBasis === "history_completed" && context?.sessionContext?.isLive)) &&
+      (!task.completionBasis || task.completionBasis === "history_completed")
+    ) {
+      task.status = "in_progress";
+      task.completionBasis = null;
+      if (!locked.has("progress")) task.progress = progressFromSubtasks(task.subtasks);
+      task.attention = context?.attention || null;
+      changed = true;
+    }
+    if (!locked.has("goal") && !locked.has("goalObject") && context?.sessionGoal && (!task.goal || !task.goal.text)) {
+      task.goal = goalObjectFor(null, context, task.status);
+      changed = true;
+    }
+    if (closeSubtasksForDoneTask(task)) changed = true;
+    if (syncProgressFromSubtasks(task)) changed = true;
+    if (
+      task.status === "done" &&
+      !(task.lockedFields || []).includes("progress") &&
+      task.progress !== 100 &&
+      trustedUnfinishedSubtasks(task).length === 0
+    ) {
+      task.progress = 100;
+      changed = true;
+    }
+    if (syncGoalStatus(task)) changed = true;
+    if (changed) {
+      attachSession(task, meta, (task.evidence || []).length);
+      task.lastActivityAt = Math.max(task.lastActivityAt || 0, meta.lastActivityAt || 0);
+      touchTask(task);
+      truncateTask(task);
+    }
+    return changed;
+  }
+
+  /**
+   * Meaningful-change gate (v2 token efficiency).
+   * Re-judge only when: first analysis, a turn ended after the last analysis, or
+   * a new user message arrived (after the cooldown). Live turns wait for their
+   * end — tool-only appends never trigger an LLM call.
+   */
+  function shouldRunAi(meta, cachedMeta) {
+    if (!cachedMeta || !cachedMeta.aiAt) return true; // first analysis
+    const intervalOk = Date.now() - (Date.parse(cachedMeta.aiAt) || 0) >= MIN_AI_INTERVAL_MS;
+    return intervalOk && hasNewAiInput(meta, cachedMeta, !meta.isLive);
+  }
+
+  function hasNewAiInput(meta, cachedMeta, includeUser = true) {
+    return (Number(meta.lastTurnEnd?.seq) || 0) > (Number(cachedMeta.aiLastSeq) || 0) ||
+      (includeUser && (meta.userCount || 0) > (cachedMeta.aiUserCount || 0));
+  }
+
+  function hasCurrentAiIgnore(meta, cachedMeta) {
+    return Boolean(cachedMeta?.aiAt && cachedMeta.aiIgnored === true && !hasNewAiInput(meta, cachedMeta));
+  }
+
+  /** Very small sessions are cheap to card with rules only. */
+  function isLowValueForAi(meta) {
+    const userCount = meta.userCount || 0;
+    const eventCount = meta.eventCount || 0;
+    const signals = (meta.deliverableCount || 0) + (meta.errorCount || 0);
+    return userCount < 2 && eventCount < 60 && signals === 0;
+  }
+
+  function dailyAiRemaining() {
+    const usage = rolloverUsage(state.usage);
+    state.usage = usage;
+    return Math.max(0, (state.settings.dailyAiCallLimit || DEFAULT_SETTINGS.dailyAiCallLimit) - usage.budgetUsed);
+  }
+
+  function reserveAiUnit() {
+    if (stopped) return false;
+    if (loaded.stateWriteBlocked) throw Object.assign(new Error("budget-storage"), { code: "budget-storage" });
+    const usage = store.reserveAiBudget(state.usage, state.settings.dailyAiCallLimit || DEFAULT_SETTINGS.dailyAiCallLimit);
+    if (!usage) return false;
+    state.usage = usage;
+    return true;
+  }
+
+  function recordUsage({ calls = 0, attempts = 0, tokens = 0 } = {}) {
+    state.usage = rolloverUsage(state.usage);
+    state.usage.calls += Math.max(0, Number(calls) || 0);
+    state.usage.attempts += Math.max(0, Number(attempts) || 0);
+    state.usage.tokens += Math.max(0, Number(tokens) || 0);
+  }
+
+  function persistExplicitAiUsage(result) {
+    if (stopped) return;
+    const budget = readAnalyzerBudget();
+    if (!budget.calls) return;
+    recordUsage({ calls: result.ok ? 1 : 0, attempts: budget.attempts, tokens: budget.tokens });
+    if (persistState()) emitChanged("settings");
+  }
+
+  function applyAiMeta(meta, { digestBytes = 0, ignored = false } = {}) {
+    const previous = cache.sessions[meta.id];
+    const alreadyParsed = previous && previous.sigKey === meta.sigKey && !previous.unparsed && !previous.meta.parseError;
+    const entry = alreadyParsed ? previous : { sigKey: meta.sigKey, pendingApply: true };
+    entry.meta = {
+      ...meta,
+      aiAt: new Date().toISOString(),
+      aiLastSeq: meta.lastEventSeq || 0,
+      aiUserCount: meta.userCount || 0,
+      aiTurnEndKind: meta.lastTurnEnd?.kind || null,
+      aiDigestBytes: digestBytes || 0,
+      aiIgnored: ignored,
+      // A successful analysis clears the previous failure/cooldown markers so a
+      // stale error can never gate the next meaningful change.
+      llmError: null,
+      aiErrorAt: null,
+      aiErrorRoute: null,
+    };
+    cache.sessions[meta.id] = entry;
+    sessionsById.set(meta.id, entry.meta);
+    return entry.meta;
+  }
+
+  /* ------------------------------ scan ----------------------------- */
+
+  function findTaskBySession(sessionId) {
+    if (!sessionId) return null;
+    let archived = null;
+    for (const task of state.tasks) {
+      if (task.primarySessionId !== sessionId && !task.sessions?.some((session) => session.id === sessionId)) continue;
+      if (!task.archived) return task;
+      archived ||= task;
+    }
+    return archived;
+  }
+
+  // Only implicit primary DSH bindings can legitimately be generated as a
+  // group. Supporting, explicitly relinked, manual and external sources stay exclusive.
+  function splitPrimary(task) {
+    const sid = task?.primarySessionId;
+    if (!sid || !["auto", "auto+edited"].includes(task.origin) ||
+        !task.sessions?.some((s) => s.id === sid && !s.linkedByUser)) return null;
+    return sid;
+  }
+
+  function recordedSibling(entry, other) {
+    const sid = splitPrimary(other);
+    return entry.kind === "delete" && sid && sid === splitPrimary(entry.task) &&
+      Array.isArray(entry.splitSiblings) && entry.splitSiblings.some((s) =>
+        s?.id === other.id && typeof other.createdAt === "string" && s.createdAt === other.createdAt);
+  }
+
+  function splitSiblingsAtDeletion(task) {
+    const sid = splitPrimary(task);
+    if (!sid || typeof task.createdAt !== "string") return [];
+    const peers = state.tasks.filter((other) => other !== task && splitPrimary(other) === sid);
+    // A sibling already in the bin is known ONLY when its own deletion record
+    // explicitly observed this incarnation. This makes restore order irrelevant.
+    for (const entry of state.recovery) if (recordedSibling(entry, task)) peers.push(entry.task);
+    const peersWithIdentity = peers.filter((other) => typeof other.createdAt === "string");
+    if (peersWithIdentity.length > RECOVERY_LIMIT) throw conflict(t("同源任务过多，无法安全保留恢复记录"));
+    return peersWithIdentity.map(({ id, createdAt }) => ({ id, createdAt }));
+  }
+
+  function isSupportingSession(task, sessionId) {
+    return Boolean(task?.primarySessionId && task.primarySessionId !== sessionId);
+  }
+
+  /**
+   * A plugin's own maintenance conversation (for example dsh-mnemon's idle
+   * review) runs as a normal top-level session once the plugin stops spawning
+   * it as a subagent, so `origin`/`delegationDepth` no longer identify it. It
+   * has no human requester and must never become a task card: the board would
+   * grow one card per maintenance pass, each looking like work the owner did.
+   */
+  function isMachineDelegatedSession(meta) {
+    return typeof meta?.delegatedTask === "string" && meta.delegatedTask !== "";
+  }
+
+  /**
+   * True only when the cache holds a clean, current parse (`delegatedRev === 1`,
+   * no `parseError`, matching signature when discovered) that classified the
+   * session as plugin maintenance work. Destructive repair never acts on stale
+   * or failed parses.
+   */
+  function isConfirmedMachineDelegatedSession(entry, currentSigKey = null) {
+    const meta = entry?.meta;
+    if (!meta || entry?.unparsed || meta.parseError || meta.delegatedRev !== 1) return false;
+    if (currentSigKey && entry.sigKey !== currentSigKey) return false;
+    return isMachineDelegatedSession(meta);
+  }
+
+  /**
+   * Resolve classification for a live `turn/end` session whose cache predates
+   * `delegatedRev`. Avoids pinning a maintenance session right after upgrade
+   * before the first scan has run.
+   */
+  function classifyLiveSessionMeta(sessionId, currentMeta) {
+    const meta = currentMeta?.file ? currentMeta : findLiveSessionMeta(sessionId);
+    if (!meta?.file) return currentMeta || meta || null;
+    try {
+      const previous = cache.sessions[sessionId];
+      const parsed = source.loadParsed(meta);
+      const entry = cacheEntryFor(parsed, meta);
+      // Keep the next incremental scan applying this turn's evidence/progress
+      // instead of skipping it just because the live listener updated sigKey.
+      if (!previous || previous.sigKey !== entry.sigKey || previous.pendingApply) entry.pendingApply = true;
+      cache.sessions[sessionId] = entry;
+      sessionsById.set(sessionId, entry.meta);
+      return entry.meta;
+    } catch (error) {
+      return { ...meta, parseError: String(error?.message || error) };
+    }
+  }
+
+  /**
+   * Remove cards whose only source sessions are machine-delegated maintenance
+   * runs. Earlier versions of this board could not tell those sessions from a
+   * human conversation, so every maintenance pass left a card behind — and its
+   * analyzer sometimes re-derived the owner's real tasks from the reviewed
+   * checkpoint, which is how duplicates appeared next to the genuine card.
+   *
+   * Such a card has no owner meaning: its source is a machine review, and the
+   * genuine task keeps its own human-sourced card. Two dispositions keep this
+   * lossless:
+   *   - untouched auto card → deleted (recorded in `state.recovery` within the
+   *     store's 50-entry retention window so `task.restore` brings it back, and
+   *     the session is suppressed so a later scan cannot rebuild it);
+   *   - owner-touched auto card (edited provenance, renamed, locked a field,
+   *     added a manual subtask, pinned it, accepted it, or referenced by
+   *     another task's relations) → archived instead, preserving all user edits
+   *     and keeping any pending merge undo valid;
+   *   - manually created cards (`origin === "manual"`) and cards the owner
+   *     explicitly restored or unarchived (`maintenanceRetained`) are never
+   *     retired.
+   * AI-written subtasks and AI-set fields never protect a card: the maintenance
+   * run wrote those itself.
+   *
+   * Also clears stale `task.review` notices owned by confirmed maintenance
+   * sessions even when a card stays active due to human supporting sessions.
+   *
+   * @returns {number} cards removed, archived, or review-cleared by this scan.
+   */
+  function retireMaintenanceCards(scanned, discoveredById = null) {
+    if (!scanned) return 0;
+    let changed = 0;
+    // Pre-index reverse relation references and session reference counts in O(N).
+    const referencedIds = new Set();
+    const sessionRefCount = new Map();
+    for (const task of state.tasks) {
+      for (const link of task.relations || []) {
+        if (link?.taskId && link.taskId !== task.id) referencedIds.add(link.taskId);
+      }
+      const seen = new Set();
+      if (task.primarySessionId) seen.add(task.primarySessionId);
+      for (const entry of task.sessions || []) if (entry?.id) seen.add(entry.id);
+      for (const sid of seen) sessionRefCount.set(sid, (sessionRefCount.get(sid) || 0) + 1);
+    }
+    const removedIds = new Set();
+    for (const task of state.tasks) {
+      if (task.archived) continue;
+      if (task.review?.sessionId) {
+        const reviewId = task.review.sessionId;
+        const reviewSig = discoveredById?.get(reviewId)?.sigKey || null;
+        if (isConfirmedMachineDelegatedSession(cache.sessions[reviewId], reviewSig)) {
+          dismissReview(task);
+          touchRecoveredTask(task, state.recovery, 0);
+          changed += 1;
+        }
+      }
+      if (task.origin === "manual" || task.maintenanceRetained === true) continue;
+      const sessions = (task.sessions || []).map((entry) => entry.id).filter(Boolean);
+      if (!sessions.length) continue;
+      // Every source session must have a clean, current parse classifying it as
+      // machine work; one human or unverified session keeps the card active.
+      if (!sessions.every((id) => isConfirmedMachineDelegatedSession(cache.sessions[id], discoveredById?.get(id)?.sigKey || null))) continue;
+      const hasManualSubtask = (task.subtasks || []).some(isUserSubtask);
+      const hasLockedField = (task.lockedFields || []).some((field) => field !== "status");
+      const hasUserHistory = (task.history || []).some((entry) => entry?.by === "user" && entry.kind !== "create");
+      const hasOwnerMetadata = Boolean(
+        task.notes || task.acceptanceCriteria || task.dueDate ||
+        task.externalRefs?.length || task.localFiles?.length || task.relations?.length,
+      );
+      const ownerTouched =
+        task.origin === "auto+edited" ||
+        task.pinned === true ||
+        hasManualSubtask ||
+        hasLockedField ||
+        hasUserHistory ||
+        hasOwnerMetadata ||
+        referencedIds.has(task.id);
+      if (ownerTouched) {
+        if (task.archived !== true) {
+          dismissReview(task);
+          pushHistory(task, {
+            kind: "archive",
+            from: false,
+            to: true,
+            by: "ai",
+            note: t("来源为插件自动维护会话，已归档"),
+          });
+          task.archived = true;
+          touchRecoveredTask(task, state.recovery, 0);
+          changed += 1;
+        }
+        continue;
+      }
+      removedIds.add(task.id);
+      const seenOnCard = new Set([task.primarySessionId, ...sessions].filter(Boolean));
+      for (const sid of seenOnCard) sessionRefCount.set(sid, Math.max(0, (sessionRefCount.get(sid) || 0) - 1));
+      const suppress = sessions.filter((id) => !exclusions.entries(state.suppressedSessions).has(id) && (sessionRefCount.get(id) || 0) === 0);
+      state.recovery.push({
+        task,
+        kind: "delete",
+        at: new Date().toISOString(),
+        suppressed: suppress,
+        automatic: "maintenance-session",
+      });
+      state.deletedLog.push({
+        id: task.id,
+        title: task.title,
+        origin: task.origin,
+        deletedAt: new Date().toISOString(),
+        sessionIds: sessions,
+        automatic: "maintenance-session",
+      });
+      exclusions.remember(state.suppressedSessions, suppress);
+      changed += 1;
+    }
+    if (removedIds.size) state.tasks = state.tasks.filter((candidate) => !removedIds.has(candidate.id));
+    if (changed) {
+      logInfo(`[super-kanban] retired ${changed} card(s) created for plugin maintenance sessions`);
+      schedulePersist();
+    }
+    return changed;
+  }
+
+  const STALE_AWAITING_BASIS_RE = /(?:等待完成依据|awaiting completion evidence)/i;
+
+  /**
+   * Upgrade-safe cleanup for historical auto cards created by earlier versions
+   * (or lingering past the stale window) that still carry active review /
+   * interrupted / waiting_user attention. Never touches manual, edited, pinned,
+   * locked-status, acceptance-criteria, live, or unfinished-user-subtask cards.
+   */
+  function retireStaleReviewAttention() {
+    const cutoff = Date.now() - STALE_SESSION_DAYS * DAY;
+    let settled = 0;
+    for (const task of state.tasks) {
+      if (!task || task.archived || task.origin !== "auto") continue;
+      if (task.pinned || task.acceptanceCriteria) continue;
+      if (task.status === "done") continue;
+      const locked = new Set(Array.isArray(task.lockedFields) ? task.lockedFields : []);
+      if (locked.has("status")) continue;
+      if (!["review", "interrupted", "waiting_user"].includes(task.attention)) continue;
+      if (task.sessionContext?.isLive) continue;
+      const linkedIds = new Set([task.primarySessionId, ...(task.sessions || []).map((entry) => entry?.id)].filter(Boolean));
+      let hasLiveSession = false;
+      for (const sid of linkedIds) {
+        const meta = sessionsById.get(sid) || cache.sessions[sid]?.meta;
+        if (meta && source.sessionLiveness(meta)) {
+          hasLiveSession = true;
+          break;
+        }
+      }
+      if (hasLiveSession) continue;
+      if (trustedUnfinishedSubtasks(task).length > 0) continue;
+      const activityAt = Math.max(Number(task.lastActivityAt) || 0, Number(task.sessionContext?.lastActivityAt) || 0);
+      if (!activityAt || activityAt >= cutoff) continue;
+
+      const from = task.status;
+      if (
+        task.attention === "review" &&
+        task.status === "in_progress" &&
+        task.ai?.engine === "llm" &&
+        STALE_AWAITING_BASIS_RE.test(task.ai?.reason || "")
+      ) {
+        task.status = "done";
+        task.completionBasis = "history_completed";
+        task.attention = null;
+        dismissReview(task);
+        closeSubtasksForDoneTask(task);
+        if (!locked.has("progress") && trustedUnfinishedSubtasks(task).length === 0) task.progress = 100;
+        syncGoalStatus(task);
+        pushHistory(task, {
+          kind: "status",
+          from,
+          to: "done",
+          by: "ai",
+          note: t("历史会话已多日无活动，按先前的完成研判归入已完成"),
+        });
+      } else {
+        task.attention = null;
+        if (task.status === "in_progress") {
+          task.status = "backlog";
+          syncGoalStatus(task);
+          pushHistory(task, {
+            kind: "status",
+            from,
+            to: "backlog",
+            by: "ai",
+            note: t("历史会话已多日无活动，移出待处理"),
+          });
+        } else {
+          pushHistory(task, {
+            kind: "ai",
+            by: "ai",
+            note: t("历史会话已多日无活动，清除待处理提示"),
+          });
+        }
+      }
+      touchTask(task);
+      truncateTask(task);
+      settled += 1;
+    }
+    if (settled > 0) {
+      logInfo(`[super-kanban] settled ${settled} stale historical attention card(s)`);
+      schedulePersist();
+    }
+    return settled;
+  }
+
+  function isCasualSession(meta) {
+    return meta?.casualConversation === true && !meta.goalText && !meta.parseError && !parentToChildren.get(meta.id)?.length;
+  }
+
+  /* ------------------------- review strip --------------------------- */
+
+  /**
+   * The task a session speaks for. An explicit primary session wins over a
+   * supporting link so one conversation never pins a shared teammate's card.
+   */
+  function primaryTaskForSession(sessionId) {
+    if (!sessionId) return null;
+    let fallback = null;
+    for (const task of state.tasks) {
+      if (!task || task.archived) continue;
+      if (task.primarySessionId === sessionId) return task;
+      // Legacy cards without an explicit primary can still be adopted; a card
+      // that names another session as primary never owns this session's review.
+      if (!fallback && !task.primarySessionId && task.sessions?.some((session) => session?.id === sessionId)) fallback = task;
+    }
+    return fallback;
+  }
+
+  /**
+   * Queue (or refresh) the "turn ended, awaiting approval" notice pinned above
+   * the floating entry. Idempotent for the same turn; an accepted card is never
+   * re-queued by a late scan of the turn the user already approved.
+   */
+  function markTaskReview(task, { sessionId, seq = 0, at = Date.now(), kind = "completed" } = {}) {
+    if (!task || task.archived || !sessionId) return false;
+    const nextSeq = Number(seq) > 0 ? Math.floor(Number(seq)) : 0;
+    const previous = task.review;
+    if (previous && previous.sessionId === sessionId && Number(previous.seq) === nextSeq && nextSeq > 0) return false;
+    task.review = {
+      at: Math.floor(Number(at) > 0 ? Number(at) : Date.now()),
+      sessionId,
+      seq: nextSeq,
+      kind: REVIEW_KINDS.has(kind) ? kind : "completed",
+    };
+    touchTask(task);
+    return true;
+  }
+
+  /** Clear the notice and remember the dismissed turn so the settle scan cannot re-queue it. */
+  function dismissReview(task) {
+    const review = task?.review;
+    if (review?.sessionId) {
+      const seq = Number(review.seq);
+      if (seq > 0) recordReviewSeen(review.sessionId, seq);
+      // A live event may land with seq 0; remember the dismissal so the
+      // settle scan can record the real seq without pinning the same turn again.
+      else recordReviewDeferred(review.sessionId);
+    }
+    if (task) task.review = null;
+  }
+
+  /** Remember the newest processed turn-end seq for one session (bounded). */
+  function recordReviewSeen(sessionId, seq) {
+    const number = Number(seq);
+    if (!sessionId || !(number > 0)) return;
+    const prev = Object.hasOwn(state.reviewSeen, sessionId) ? Number(state.reviewSeen[sessionId]) : 0;
+    if (!(prev >= number)) state.reviewSeen[sessionId] = Math.floor(number);
+    const keys = Object.keys(state.reviewSeen);
+    if (keys.length > REVIEW_SEEN_LIMIT) {
+      for (const key of keys.slice(0, keys.length - REVIEW_SEEN_LIMIT)) delete state.reviewSeen[key];
+    }
+  }
+
+  /** Remember a seq-0 dismissal until the settle scan observes the real turn. */
+  function recordReviewDeferred(sessionId) {
+    if (!sessionId) return;
+    // Wall-clock time of the dismissal, so a later turn that ends afterwards
+    // can still pin even if it lands before the settle scan.
+    state.reviewDeferred[sessionId] = Date.now();
+    const keys = Object.keys(state.reviewDeferred);
+    if (keys.length > REVIEW_SEEN_LIMIT) {
+      for (const key of keys.slice(0, keys.length - REVIEW_SEEN_LIMIT)) delete state.reviewDeferred[key];
+    }
+  }
+
+  /** Consume a deferred dismissal. Returns the dismissal timestamp, or 0. */
+  function consumeReviewDeferred(sessionId) {
+    if (!sessionId || !Object.hasOwn(state.reviewDeferred, sessionId) || !state.reviewDeferred[sessionId]) return 0;
+    const at = Number(state.reviewDeferred[sessionId]) || 0;
+    delete state.reviewDeferred[sessionId];
+    return at;
+  }
+
+  /**
+   * Scan-side turn-end bookkeeping. The first sighting of an old session only
+   * seeds the ledger; a later turn-end on the same session pins a review card.
+   */
+  function markScanReview(meta, findReviewOwner) {
+    const sessionId = meta?.id;
+    const seq = Number(meta?.lastTurnEnd?.seq) || 0;
+    if (!sessionId || !seq) return false;
+    const firstSighting = !Object.hasOwn(state.reviewSeen, sessionId) || !state.reviewSeen[sessionId];
+    const seen = Object.hasOwn(state.reviewSeen, sessionId) ? Number(state.reviewSeen[sessionId]) || 0 : 0;
+    const fresh = Date.now() - (Number(meta.lastTurnEnd.time) || 0) <= REVIEW_FRESH_MS;
+    const deferredAt = Object.hasOwn(state.reviewDeferred, sessionId) ? Number(state.reviewDeferred[sessionId]) || 0 : 0;
+    // Observations that would not pin anyway (seed-only or already in the
+    // ledger) must keep the deferred marker: an in-flight or early scan may
+    // still be looking at a turn older than the one the user just dismissed.
+    if (firstSighting ? !fresh : seen >= seq) {
+      recordReviewSeen(sessionId, seq);
+      return false;
+    }
+    if (meta.origin === "subagent" || Number(meta.delegationDepth) > 0 || isMachineDelegatedSession(meta)) {
+      recordReviewSeen(sessionId, seq);
+      return false;
+    }
+    const task = findReviewOwner(sessionId);
+    if (!task) {
+      recordReviewSeen(sessionId, seq);
+      return false;
+    }
+    // This observation would pin a card. Consume a deferred dismissal only
+    // here, and only skip when it is the same turn (ended at or before the
+    // dismissal). A later turn that landed before this scan still pins.
+    // Values <= 1 are a legacy boolean sentinel that cannot tell turns apart.
+    if (deferredAt) {
+      consumeReviewDeferred(sessionId);
+      recordReviewSeen(sessionId, seq);
+      const turnTime = Number(meta.lastTurnEnd.time) || 0;
+      if (deferredAt <= 1 || turnTime <= deferredAt) return false;
+    } else {
+      recordReviewSeen(sessionId, seq);
+    }
+    return markTaskReview(task, {
+      sessionId,
+      seq,
+      at: meta.lastTurnEnd.time || Date.now(),
+      kind: meta.lastTurnEnd.kind,
+    });
+  }
+
+  /* --------------------- cross-session duplicate merge --------------- */
+
+  function sessionEntryFromMeta(meta, evidenceCount = 0) {
+    return {
+      id: meta.id,
+      title: meta.title || t("会话 {0}", [String(meta.id).slice(-6)]),
+      seqEnd: meta.lastEventSeq || 0,
+      evidenceCount,
+    };
+  }
+
+  function isEligibleForAutoTask(meta, cutoff) {
+    if (meta.origin !== "main") return false;
+    // A plugin's own maintenance run is machine work, not an owner task.
+    if (isMachineDelegatedSession(meta)) return false;
+    if (!meta.hasUserMessages) return false;
+    if (exclusions.entries(state.ignoredSessions).has(meta.id)) return false;
+    if (exclusions.entries(state.suppressedSessions).has(meta.id)) return false;
+    if (meta.workspaceId && (state.settings.excludeWorkspaces || []).includes(meta.workspaceId)) return false;
+    const activityAt = Number(meta.lastActivityAt) || 0;
+    return !activityAt || activityAt >= cutoff || source.sessionLiveness(meta);
+  }
+
+  function activeCutoff() {
+    return Date.now() - state.settings.initialDays * DAY;
+  }
+
+  function promptCandidateTasks(meta, bound = findTaskBySession(meta.id)) {
+    const cutoff = activeCutoff();
+    return selectPromptCandidates(state.tasks, bound, meta.workspaceId, cutoff);
+  }
+
+  /** Build the compact meta object persisted in sessions-cache.json. */
+  function cacheEntryFor(parsed, discovered) {
+    const meta = source.metaFromParsed(parsed);
+    // Persist only the short excerpt and presentation count. A cancelled scan
+    // can replay a child's evidence without reopening the log or judging its parent.
+    if (meta.origin === "subagent" && meta.parentSession) {
+      meta.childEvidence = { quote: clipText(parsed.lastAssistantText?.text || "", EVIDENCE_QUOTE_LIMIT),
+        deliveries: parsed.deliverables.length };
+    }
+    return finishCacheMeta(meta, discovered, parsed.turnOutline, isCasualConversation(parsed));
+  }
+
+  function finishCacheMeta(meta, discovered, turnOutline, casualConversation) {
+    const previous = cache.sessions[meta.id]?.meta || null;
+    meta.workspaceId = discovered?.workspaceId ?? previous?.workspaceId ?? null;
+    meta.workspaceTitle = discovered?.workspaceTitle ?? previous?.workspaceTitle ?? null;
+    meta.workspacePath = discovered?.workspacePath ?? previous?.workspacePath ?? null;
+    meta.goalText = discovered?.goalText ?? meta.goalText ?? previous?.goalText ?? null;
+    meta.goalStatus = discovered?.goalStatus ?? meta.goalStatus ?? previous?.goalStatus ?? null;
+    meta.turnOutline = turnOutline || previous?.turnOutline || [];
+    // Keep the meaningful-change gate markers across re-parses.
+    meta.aiAt = previous?.aiAt || null;
+    meta.aiLastSeq = previous?.aiLastSeq || 0;
+    meta.aiUserCount = previous?.aiUserCount || 0;
+    meta.aiTurnEndKind = previous?.aiTurnEndKind ?? null;
+    meta.aiDigestBytes = previous?.aiDigestBytes || 0;
+    meta.aiIgnored = previous?.aiIgnored === true;
+    meta.llmError = previous?.llmError || null;
+    meta.aiErrorAt = previous?.aiErrorAt || null;
+    meta.aiErrorRoute = previous?.aiErrorRoute || null;
+    // Marks a parse that prefers session/title events over the projcache
+    // placeholder. Stale caches from earlier versions re-parse once.
+    meta.titleRev = 2;
+    // Marks a parse that classifies machine-delegated maintenance sessions.
+    // Caches written before this field existed re-parse once so the cards that
+    // those passes created are never resurrected by an unchanged log.
+    meta.delegatedRev = 1;
+    meta.casualConversation = casualConversation;
+    return { sigKey: meta.sigKey, meta };
+  }
+
+  function hydrateMeta(discovered) {
+    const cached = cache.sessions[discovered.id];
+    const meta = cached?.meta
+      ? { ...cached.meta }
+      : {
+          id: discovered.id,
+          file: discovered.file,
+          dir: discovered.dir,
+          sig: discovered.sig,
+          sigKey: discovered.sigKey,
+          title: discovered.title,
+          createdAt: discovered.createdAt,
+          cwd: discovered.cwd,
+          parentSession: discovered.parentSession,
+          delegationDepth: discovered.delegationDepth,
+          origin: discovered.origin,
+          lastActivityAt: discovered.lastActivityAt,
+          lastEventSeq: 0,
+          eventCount: 0,
+          turnCount: discovered.turnCount,
+          isLive: false,
+          hasUserMessages: false,
+          userCount: 0,
+          deliverableCount: 0,
+          errorCount: 0,
+          todoCounts: { total: 0, completed: 0, pending: 0, inProgress: 0 },
+          turnOutline: discovered.turnOutline,
+          activity: {},
+          aiAt: null,
+        };
+    // Workspace registry can change between scans — always trust discovery.
+    meta.workspaceId = discovered.workspaceId ?? meta.workspaceId ?? null;
+    meta.workspaceTitle = discovered.workspaceTitle ?? meta.workspaceTitle ?? null;
+    meta.workspacePath = discovered.workspacePath ?? meta.workspacePath ?? null;
+    meta.goalText = discovered.goalText ?? meta.goalText ?? null;
+    meta.goalStatus = discovered.goalStatus ?? meta.goalStatus ?? null;
+    meta.file = discovered.file;
+    meta.dir = discovered.dir;
+    meta.sig = discovered.sig;
+    meta.sigKey = discovered.sigKey;
+    return meta;
+  }
+
+  function childEvidenceRow(meta) {
+    const outcome = { completed: t("本轮结束"), error: t("以错误结束"), aborted: t("已中止"), interrupted: t("已中断") };
+    const label = meta.isLive ? t("运行中") : outcome[meta.lastTurnEnd?.kind] || t("状态待确认");
+    const count = meta.childEvidence.deliveries;
+    return {
+      id: `e_${meta.id.slice(-6)}_subagent`, kind: meta.isLive ? "tool" : "artifact",
+      text: clipText(t("子代理会话「{0}」{1}（{2} 事件{3}）", [clipText(meta.title, 40), label, meta.eventCount, count ? t("，{0} 次交付", [count]) : ""]), EVIDENCE_TEXT_LIMIT),
+      quote: clipText(meta.childEvidence.quote || meta.title, EVIDENCE_QUOTE_LIMIT),
+      seq: meta.lastEventSeq, time: meta.lastActivityAt, sessionId: meta.id, sessionTitle: meta.title,
+    };
+  }
+
+  // A rendered short ID is not an identity: two siblings can share a suffix.
+  const isChildRow = (row) => typeof row?.id === "string" && row.id.endsWith("_subagent");
+  function replaceChildRows(current, rows) {
+    return mergeTaskEvidence([...rows.values()], current.filter(row => !isChildRow(row) || !rows.has(row.sessionId)));
+  }
+
+  function childEvidenceOwner(parentId, taskIndex) {
+    const bound = taskIndex.bySession(parentId);
+    if (!bound || bound.archived) return null;
+    if (isSupportingSession(bound, parentId) || bound.origin === "manual" ||
+        bound.sessions?.some(s => s.id === parentId && s.linkedByUser)) return bound;
+    const slot = resolveGeneratedTask(parentId, 0, taskIndex);
+    // Do not substitute a split sibling for a deleted or archived slot zero.
+    if (!slot.task && state.recovery.some(entry => entry.task.id === slot.id && recordedSibling(entry, bound))) return null;
+    const owner = splitPrimary(slot.task) === parentId ? slot.task : bound;
+    return owner.archived ? null : owner;
+  }
+
+  async function refreshChildEvidence(groups, discoveredById, taskIndex, cutoff, workspaceId) {
+    for (const [parentId, children] of groups) {
+      if (stopped || scanCancel) break;
+      const sourceParent = discoveredById.get(parentId);
+      const allowed = () => {
+        const parent = metaForSessionId(parentId);
+        return sourceParent && parent && !parent.parseError && !scanDetails.failures.has(parentId) &&
+          (!workspaceId || parent.workspaceId === workspaceId) && isEligibleForAutoTask(parent, cutoff);
+      };
+      const original = allowed() && childEvidenceOwner(parentId, taskIndex);
+      if (!original) continue;
+      const allowedChild = (id, meta, indexed) => indexed.has(id) && meta.parentSession === parentId &&
+        !state.settings.excludeWorkspaces.includes(meta.workspaceId) && !exclusions.entries(state.ignoredSessions).has(id) &&
+        !exclusions.entries(state.suppressedSessions).has(id);
+      const indexed = new Set(parentToChildren.get(parentId) || []);
+      const rows = new Map();
+      for (const [id, meta] of children) if (allowedChild(id, meta, indexed)) rows.set(id, childEvidenceRow(meta));
+      const previous = original.evidence || [];
+      const preview = replaceChildRows(previous, rows);
+      if (JSON.stringify(previous) === JSON.stringify(preview)) continue;
+      // Only the bounded visible window can change. Check the old window too:
+      // a replaced row that would now fall outside the cap must be verified.
+      const visible = new Set([...previous, ...preview].filter(isChildRow).map(row => row.sessionId));
+      const changed = [...visible].filter(id => rows.has(id) &&
+        JSON.stringify(previous.filter(row => isChildRow(row) && row.sessionId === id)) !== JSON.stringify([rows.get(id)]));
+      if (!changed.length) continue;
+      const checks = await Promise.all(changed.map(id => scanSourceStillCurrent(children.get(id))));
+      // Read the parent last; it may have changed while the children were checked.
+      if (stopped || scanCancel) break;
+      const parentOk = await scanSourceStillCurrent(sourceParent);
+      if (stopped || scanCancel) break;
+      const owner = allowed() && childEvidenceOwner(parentId, taskIndex);
+      if (!owner || owner.id !== original.id || owner.createdAt !== original.createdAt) continue;
+      if (!parentOk) {
+        recordScanFailure(sourceParent, "apply", "session-changed");
+        // Retrying this scan must revisit the child deltas as well as the parent.
+        for (const id of changed) if (!scanDetails.failures.has(id)) recordScanFailure(children.get(id), "apply", "session-changed");
+        continue;
+      }
+      const currentChildren = new Set(parentToChildren.get(parentId) || []);
+      const verified = new Map();
+      changed.forEach((id, index) => {
+        const meta = children.get(id), latest = metaForSessionId(id);
+        if (!allowedChild(id, meta, currentChildren)) return;
+        if (checks[index] && latest?.file === meta.file && latest.sigKey === meta.sigKey) verified.set(id, rows.get(id));
+        else if (!scanDetails.failures.has(id)) recordScanFailure(children.get(id), "apply", "session-changed");
+      });
+      if (!verified.size) continue;
+      const evidence = replaceChildRows(owner.evidence || [], verified);
+      if (JSON.stringify(evidence) === JSON.stringify(owner.evidence)) continue;
+      owner.evidence = evidence;
+      refreshSessionEvidenceCounts(owner);
+      touchTask(owner);
+      if (!scanDetails.created.has(owner.id)) scanDetails.updated.add(owner.id);
+      state.scan.updatedTasks = scanDetails.updated.size;
+      schedulePersist();
+    }
+  }
+
+  // LRU-backed small reads, off-thread large reads; the scan queue must never
+  // retain these results. A selected AI call reacquires only its own snapshot.
+  function readScanLog(meta, signal) {
+    return meta.sig?.size >= SCAN_PARSE_WORKER_THRESHOLD
+      ? readScanSource(dshHome, { meta }, signal) : source.loadParsed(meta);
+  }
+
+  async function parseDiscovered(discovered) {
+    const meta = hydrateMeta(discovered);
+    const parsed = await readScanLog(meta, scanAbort.signal);
+    return { parsed, meta };
+  }
+
+  function startScan(mode = "incremental", request = {}) {
+    return runWithLanguage(resolveBoardLanguage(), () => scanNow(mode, request));
+  }
+
+  function scanNow(mode, { workspace, manual = false, targets, retryOf = null }) {
+    if (stopped) return { ok: false, error: "stopped", message: t("服务已停止") };
+    if (loaded.stateWriteBlocked) return { ok: false, error: "storage-unavailable", message: t("无法读取看板存储，请检查后重启 DSH") };
+    // The analyzer instance (budget/transport) is shared with explicit AI
+    // commands, so a scan must never overlap task.analyze/task.polishPrompt.
+    if (aiBusy) return { ok: false, error: "busy", message: t("AI 任务进行中，请稍后再试") };
+    if (scanPromise) return { ok: false, error: "busy", message: t("扫描正在进行中") };
+    const scanMode = mode === "full" ? "full" : "incremental";
+    scanCancel = false;
+    scanAbort = new AbortController();
+    const startedAt = new Date();
+    if (!workspace && !targets) {
+      lastScanStartedAt = startedAt.getTime();
+      if (turnScanSettledAt <= lastScanStartedAt) {
+        turnScanSettledAt = 0;
+        turnScanDeadline = 0;
+      } else if (turnScanDeadline <= lastScanStartedAt) {
+        // A burst can trigger a scan while its most recent event is still settling.
+        turnScanDeadline = lastScanStartedAt + TURN_SCAN_MAX_WAIT_MS;
+      }
+    }
+    scanHasConclusion = false;
+    state.scan = {
+      ...emptyScanState(),
+      state: "running",
+      phase: "discover",
+      mode: scanMode,
+      manual,
+      retryOf,
+      workspaceId: workspace?.id ?? null,
+      workspaceTitle: workspace?.title ?? null,
+      first: !workspace && !targets && (!state.settings.lastScanAt ||
+        (!state.scan.workspaceId && state.scan.first && (state.scan.state !== "done" || state.scan.cancelled))),
+      startedAt: startedAt.toISOString(),
+    };
+    scanDetails = { failures: new Map(), created: new Set(), updated: new Set() };
+    setScanMessage((t) => t("正在发现会话…"));
+    scanDigestBytes = [];
+    scanRetiredMaintenanceCards = 0;
+    scanUsageRecorded = { calls: 0, attempts: 0, tokens: 0 };
+    broadcastScan(true);
+    scanPromise = (async () => {
+      let failure = null;
+      try {
+        await new Promise(setImmediate);
+        if (!stopped && !scanCancel) await runScanBody(scanMode, workspace?.id, targets);
+      } catch (error) {
+        if (!scanCancel && !stopped) {
+          failure = error;
+          logWarn(`[super-kanban] scan failed: ${String(error?.message || error)}`);
+        }
+      } finally {
+        // Finalization must never reject: scanPromise is the scan mutex, so a
+        // throw here would leave every future scan permanently "busy" and emit
+        // an unhandled rejection into the host process.
+        try {
+          if (!stopped) finalizeScan(failure, startedAt);
+        } catch (error) {
+          logWarn(`[super-kanban] scan finalize failed: ${String(error?.message || error)}`);
+        } finally {
+          scanPromise = null;
+          scanAbort = null;
+          scanModelAbort = null;
+        }
+      }
+    })();
+    return { ok: true, data: { accepted: true, mode: scanMode, workspaceId: state.scan.workspaceId, startedAt: state.scan.startedAt } };
+  }
+
+  /** Commit one scan's outcome, usage counters and derived board data. */
+  function finalizeScan(failure, startedAt) {
+    const finishedAt = new Date();
+    state.scan.state = failure ? "error" : "done";
+    state.scan.phase = null;
+    state.scan.cancelling = false;
+    state.scan.cancelled = scanCancel;
+    state.scan.finishedAt = finishedAt.toISOString();
+    state.scan.error = failure ? String(failure?.message || failure) : null;
+    state.scan.resultKind = failure ? "failed" : scanCancel ? "cancelled" :
+      state.scan.discoveryIncomplete || scanDetails.failures.size || state.scan.externalSourceIssues.length ? "partial" : "complete";
+    if (failure) setScanMessage((t) => t("扫描失败：{0}", [state.scan.error]));
+    else if (scanCancel) setScanMessage((t) => t("扫描已取消（已完成部分保留）"));
+    else if (!scanHasConclusion) {
+      setScanMessage((t) => t("扫描完成：{0}/{1} 个会话", [state.scan.processed, state.scan.total]));
+    }
+    if (!failure && !scanCancel && !state.scan.workspaceId && !state.scan.retryOf) {
+      state.settings.lastScanAt = finishedAt.toISOString();
+    }
+    state.activity = computeActivity();
+    const durationMs = Math.max(0, finishedAt.getTime() - startedAt.getTime());
+    const digestBytesAvg = scanDigestBytes.length
+      ? Math.round(scanDigestBytes.reduce((sum, value) => sum + value, 0) / scanDigestBytes.length)
+      : 0;
+    state.usage = rolloverUsage(state.usage);
+    state.usage.lastScan = {
+      calls: state.scan.aiCalls,
+      tokens: state.scan.tokens,
+      durationMs,
+      digestBytesAvg,
+    };
+    const remainingCalls = Math.max(0, state.scan.aiCalls - scanUsageRecorded.calls);
+    const remainingAttempts = Math.max(0, state.scan.aiAttempts - scanUsageRecorded.attempts);
+    const remainingTokens = Math.max(0, state.scan.tokens - scanUsageRecorded.tokens);
+    if (remainingCalls || remainingAttempts || remainingTokens) {
+      recordUsage({ calls: remainingCalls, attempts: remainingAttempts, tokens: remainingTokens });
+      scanUsageRecorded.calls += remainingCalls;
+      scanUsageRecorded.attempts += remainingAttempts;
+      scanUsageRecorded.tokens += remainingTokens;
+    }
+    const entry = { scan: { ...state.scan }, failures: [...scanDetails.failures.values()],
+      createdIds: [...scanDetails.created], updatedIds: [...scanDetails.updated] };
+    state.scanHistory = [entry, ...state.scanHistory].slice(0, 10);
+    if (!persistState()) {
+      state.scan.state = "error";
+      state.scan.resultKind = "failed";
+      state.scan.error = t("无法保存扫描结果");
+      setScanMessage((t) => t("扫描结果尚未保存，请检查存储后重试"));
+      entry.scan = { ...state.scan };
+      if (saveTimer) queuedStateSave = true;
+    } else {
+      // The final synchronous board save covers this checkpoint. Rewriting it
+      // would advance savedAt and invalidate an otherwise current preview.
+      queuedStateSave = false;
+      if (persistCache() && saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      // A failed cache still gets its queued retry; a new background mutation
+      // can promote that cache-only retry back to a full checkpoint.
+    }
+    if (state.scan.manual) lastManualScan = { scan: { ...state.scan }, messages: scanMessages };
+    broadcastScan(true);
+    emitChanged("scan", state.scan.newTasks + state.scan.updatedTasks + scanRetiredMaintenanceCards);
+    logInfo(
+      `[super-kanban] scan ${failure ? "failed" : "done"} · processed=${state.scan.processed}/${state.scan.total} · new=${state.scan.newTasks} updated=${state.scan.updatedTasks}${scanRetiredMaintenanceCards ? ` retired=${scanRetiredMaintenanceCards}` : ""} aiCalls=${state.scan.aiCalls}`,
+    );
+  }
+
+  function recordScanFailure(meta, phase, reason) {
+    const normalized = typeof reason === "string" ? reason.replace(/^decompress-failed:\s*/, "") : "";
+    scanDetails.failures.set(meta.id, { id: meta.id, title: clipText(meta.title || meta.id, 160), phase,
+      reason: ["session-changed", "session-log-too-large", "empty-session-log", "invalid-session-file", "zstd-decompress-failed"].includes(normalized)
+        ? normalized : phase === "read" ? "unreadable" : "apply-failed" });
+    if (phase === "read") state.scan.sessionReadFailures += 1;
+    else state.scan.applyFailures += 1;
+  }
+
+  // Small async stat, never a second parse or a worker per job. Check at
+  // apply, not just at dispatch: a later AI batch may keep a verdict waiting.
+  async function scanSourceStillCurrent(meta) {
+    try {
+      const stat = await fs.promises.lstat(meta.file);
+      const current = metaForSessionId(meta.id);
+      return stat.isFile() && !stat.isSymbolicLink() && `${stat.size}:${stat.mtimeMs}` === meta.sigKey &&
+        current?.file === meta.file && current.sigKey === meta.sigKey;
+    } catch { return false; }
+  }
+
+  async function runScanBody(mode, workspaceId, targets) {
+    const indexTicket = requestIndex.ticket();
+    const discovery = await readScanSource(dshHome, {}, scanAbort.signal);
+    state.scan.discoveryIncomplete = discovery.inaccessible;
+    if (!discovery.complete && discovery.sessions.length === 0 &&
+        (!discovery.missingRoot || Object.keys(cache.sessions).length || sessionsById.size)) {
+      throw new Error(t("会话目录暂不可读，请检查 DSH 数据目录后重试"));
+    }
+    requestIndex.publish(indexTicket, discovery);
+    const excluded = new Set(state.settings.excludeWorkspaces);
+    const discoverySessions = discovery.sessions.filter((entry) =>
+      (!targets || targets.has(entry.id)) && (!workspaceId || entry.workspaceId === workspaceId) && !excluded.has(entry.workspaceId));
+    if (targets) for (const id of targets) {
+      if (!discoverySessions.some((entry) => entry.id === id)) recordScanFailure({ id, title: metaForSessionId(id)?.title }, "read", "unreadable");
+    }
+    state.scan.phase = "read";
+    state.scan.total = targets?.size ?? discoverySessions.length;
+    if (targets) state.scan.processed = targets.size - discoverySessions.length;
+    setScanMessage((t) => t("发现 {0} 个会话，开始分析…", [discoverySessions.length]));
+    broadcastScan(true);
+
+    const cutoff = mode === "full" ? 0 : activeCutoff();
+    const discoveredById = new Map(discovery.sessions.map((entry) => [entry.id, entry]));
+    const taskIndex = createScanTaskIndex(() => state.tasks);
+    const retirementCandidateSessions = new Set();
+    for (const task of state.tasks) {
+      if (!task || task.archived || (workspaceId && task.workspaceId !== workspaceId)) continue;
+      if (task.review?.sessionId) retirementCandidateSessions.add(task.review.sessionId);
+      if (task.origin === "manual" || task.maintenanceRetained === true) continue;
+      for (const entry of task.sessions || []) {
+        if (entry?.id) retirementCandidateSessions.add(entry.id);
+      }
+    }
+    const childGroups = new Map();
+    let lowValueSkipped = 0;
+    let aiBudgetExhausted = false;
+    const startingRoute = aiSelection(llmService());
+    scanDigestBytes = [];
+    /** @type {Array<{meta:object, digest:string, rules:object, context:object, needsAi:boolean}>} */
+    const analysisJobs = [];
+
+    let yieldAt = performance.now() + SCAN_SLICE_MS;
+    for (const discovered of discoverySessions) {
+      if (performance.now() >= yieldAt) {
+        await new Promise(setImmediate);
+        yieldAt = performance.now() + SCAN_SLICE_MS;
+      }
+      if (stopped || scanCancel) break;
+      if (state.settings.excludeWorkspaces.includes(discovered.workspaceId)) continue;
+      state.scan.processed += 1;
+      if (state.scan.processed % 4 === 0) {
+        setScanMessage((t) => t("分析 {0}/{1} 个会话…", [state.scan.processed, state.scan.total]));
+        broadcastScan();
+      }
+      try {
+        const cached = cache.sessions[discovered.id];
+        const changed = !cached || cached.sigKey !== discovered.sigKey || cached.meta.file !== discovered.file;
+        let meta = hydrationSafe(discovered);
+        let parsed = null;
+        const activityAt = Math.max(Number(discovered.lastActivityAt) || 0, Number(meta?.lastActivityAt) || 0);
+        // A changed log may contain a new turn even while the projection cache
+        // is stale. Unchanged historical logs only need their compact metadata,
+        // except when an active legacy card needs one-time `delegatedRev`
+        // classification so incremental scans can retire old maintenance cards.
+        const latest = changed ? Math.max(activityAt, discovered.sig.mtimeMs) : activityAt || discovered.sig.mtimeMs;
+        const needsMaintenanceCheck =
+          retirementCandidateSessions.has(discovered.id) &&
+          !cached?.meta?.parseError &&
+          (cached?.meta?.delegatedRev !== 1 || cached?.unparsed || changed);
+        if (latest < cutoff && !source.sessionLiveness(meta || discovered) && !needsMaintenanceCheck) {
+          state.scan.historicalSkipped += 1;
+          if (meta) {
+            if (!cached) cache.sessions[discovered.id] = { sigKey: discovered.sigKey, meta, unparsed: true };
+            sessionsById.set(discovered.id, meta);
+          }
+          continue;
+        }
+        const preEligible = meta ? isEligibleForAutoTask(meta, cutoff) : false;
+        const bound = taskIndex.bySession(discovered.id);
+        const supporting = isSupportingSession(bound, discovered.id);
+        const failureCooling = cached?.meta?.aiErrorAt &&
+          (!cached.meta.aiErrorRoute || cached.meta.aiErrorRoute === aiRouteKey(startingRoute)) &&
+          Date.now() - (Date.parse(cached.meta.aiErrorAt) || 0) < AI_ERROR_COOLDOWN_MS;
+        // Revisit unchanged logs whose latest turn still needs an AI verdict,
+        // including retries for a turn newer than an existing verdict.
+        const aiDueBeforeParse = preEligible && !supporting && state.settings.aiEnabled && startingRoute.ok &&
+          !failureCooling && !isLowValueForAi(meta) && shouldRunAi(meta, cached?.meta);
+        const cachedCasual = isCasualSession(meta);
+        const cachedIgnore = preEligible && hasCurrentAiIgnore(meta, cached?.meta);
+        const forceMainParse =
+          preEligible && (mode === "full" || (!meta.parseError && (
+            (!cachedCasual && ((!bound && !cachedIgnore) || aiDueBeforeParse || cached?.pendingApply)) ||
+            typeof meta.hasOpenTurn !== "boolean" || source.sessionLiveness(meta) !== meta.isLive
+          )));
+        // Earlier caches lack the preferred title or the conversation verdict.
+        // Re-parse once so existing cards get both on upgrade.
+        // An unchanged file that already failed to parse must not be retried
+        // every incremental scan (the error path stores the current signature
+        // for that reason). A later file change still retries via `changed`.
+        const metadataStale =
+          Boolean(cached?.meta) && (cached.meta.titleRev !== 2 || typeof cached.meta.casualConversation !== "boolean" || cached.meta.delegatedRev !== 1 ||
+            (discovered.parentSession && cached.meta.origin === "subagent" && !cached.meta.childEvidence)) && !cached.meta.parseError;
+        if (changed || cached?.unparsed || forceMainParse || metadataStale || (mode === "full" && meta?.parseError)) {
+          try {
+            const result = await parseDiscovered(discovered);
+            parsed = result.parsed;
+            const entry = cacheEntryFor(parsed, discovered);
+            meta = entry.meta;
+            cache.sessions[discovered.id] = entry;
+          } catch (error) {
+            if (scanCancel || stopped) break;
+            const previous = cache.sessions[discovered.id];
+            const message = String(error?.message || error);
+            // Keep the last good metadata (the board stays usable) but store the
+            // CURRENT signature: an unchanged corrupt file is then not re-read on
+            // every scan. A partially-written log keeps growing, so its sigKey
+            // changes and the next scan retries the parse automatically.
+            cache.sessions[discovered.id] = {
+              sigKey: discovered.sigKey,
+              meta: { ...(previous?.meta || meta || {}), id: discovered.id, parseError: message },
+            };
+            recordScanFailure(discovered, "read", message);
+            logWarn("[super-kanban] could not read a session log");
+            continue;
+          }
+        } else if (meta) {
+          cache.sessions[discovered.id] = { ...cached, sigKey: discovered.sigKey, meta };
+        }
+        if (!meta || meta.parseError) {
+          if (changed || mode === "full" || Boolean(targets)) recordScanFailure(discovered, "read", meta?.parseError);
+          continue;
+        }
+        const cachedMeta = cached?.meta || null;
+        // Re-evaluate eligibility with fresh parse data (first scan has no cache).
+        const eligible = isEligibleForAutoTask(meta, cutoff);
+        // Compare with the actual card on every in-scope scan, not a consumed
+        // marker: cancelled/failed applies and restarts remain retryable.
+        if (meta.origin === "subagent" && meta.childEvidence && discovered.parentSession === meta.parentSession && meta.parentSession) {
+          if (!childGroups.has(meta.parentSession)) childGroups.set(meta.parentSession, new Map());
+          childGroups.get(meta.parentSession).set(meta.id, meta);
+        }
+        sessionsById.set(discovered.id, meta);
+        if (eligible && !bound && isCasualSession(meta)) {
+          state.scan.conversationSkipped += 1;
+          continue;
+        }
+        if (parsed && eligible) {
+          // Persist this marker with the parse signature until the card has
+          // actually consumed the result. A cancel/restart can happen in between.
+          cache.sessions[meta.id].pendingApply = true;
+          const analyzedParsed = { ...parsed, evidence: source.collectEvidence(parsed) };
+          const workspaceTitle = meta.workspaceTitle;
+          const rules = analyzeSessionRules(analyzedParsed, {
+            workspaceTitle,
+            workspacePath: meta.workspacePath,
+            maxTasks: state.settings.maxTasksPerSession || 3,
+          });
+          const context = buildV2Context(source, analyzedParsed, meta, rules.tasks[0]);
+          // v2 token gate: low-value sessions and unchanged verdict inputs stay rules-only.
+          const lowValue = isLowValueForAi(meta);
+          if (lowValue) lowValueSkipped += 1;
+          // A session whose last analysis failed cools down before it burns
+          // another budget unit (upstream outages must not drain the daily budget).
+          const aiDue = !supporting && state.settings.aiEnabled && !lowValue && !failureCooling && shouldRunAi(meta, cachedMeta);
+          let digest = "";
+          let digestBytes = 0;
+          if (aiDue) {
+            digest = source.buildDigest(parsed, {
+              workspaceTitle,
+              baselineSeq: cachedMeta?.aiLastSeq || 0,
+            });
+            digestBytes = Buffer.byteLength(digest, "utf8");
+            scanDigestBytes.push(digestBytes);
+          }
+          analysisJobs.push({
+            meta,
+            changed,
+            firstAnalysis: !cachedMeta?.aiAt,
+            digest,
+            digestBytes,
+            rules,
+            context,
+            lowValue,
+            cachedIgnore: hasCurrentAiIgnore(meta, cachedMeta),
+            needsAi: aiDue,
+          });
+        }
+      } catch {
+        // One broken session must never break the scan.
+        recordScanFailure(discovered, "read");
+        logWarn("[super-kanban] could not process a session");
+      }
+      if (state.scan.processed % 6 === 0) schedulePersist();
+    }
+
+    // Phase B: LLM analysis (model route + meaningful-change gate + budgets).
+    // The model route is resolved once per scan; an unavailable route degrades
+    // the whole AI phase to rules-only instead of failing the scan.
+    let aiDeferredReason = null;
+    let unavailableRoute = state.settings.aiEnabled && !startingRoute.ok ? startingRoute : null;
+    let aiFailureCount = 0;
+    const isAiCandidate = ({ meta }) => isEligibleForAutoTask(meta, cutoff) && !isSupportingSession(taskIndex.bySession(meta.id), meta.id);
+    let dispatchedRoute = null;
+    const checkScanRoute = () => {
+      if (!dispatchedRoute || scanModelAbort.signal.aborted) return;
+      const current = aiSelection(llmService());
+      if (!state.settings.aiEnabled || !current.ok || aiRouteKey(current) !== dispatchedRoute) scanModelAbort.abort();
+    };
+    const aiJobs = analysisJobs.filter((job) => job.needsAi && isAiCandidate(job)).sort(compareAiJobs);
+    state.scan.aiDue = aiJobs.length;
+    if (aiJobs.length > 0) {
+      const dailyRemaining = dailyAiRemaining();
+      if (!state.settings.aiEnabled || scanCancel || stopped) {
+        state.scan.aiBudget = 0;
+        state.scan.aiPending = aiJobs.length;
+      } else {
+        const route = aiSelection(llmService());
+        unavailableRoute = route.ok ? null : route;
+        if (!route.ok) {
+          state.scan.aiBudget = 0;
+          state.scan.aiPending = aiJobs.length;
+          logWarn(`[super-kanban] AI route unavailable (${route.reason}); rules only this scan`);
+        } else {
+          const dailyLimit = Number(state.settings.dailyAiCallLimit) || DEFAULT_SETTINGS.dailyAiCallLimit;
+          const perScanLimit = perScanAiLimit();
+          // The contract defines the scan budget as min(due sessions, per-scan
+          // limit, daily remaining); capping at the due count also keeps the
+          // reported budget/progress meaningful (e.g. 1/2, not 1/150).
+          const scanBudget = Math.max(0, Math.min(perScanLimit, dailyRemaining, aiJobs.length));
+          const dailyCapped = dailyRemaining <= perScanLimit;
+          state.scan.aiBudget = scanBudget;
+          state.scan.aiDailyUsed = state.usage.budgetUsed;
+          state.scan.aiDailyLimit = dailyLimit;
+          analyzer.resetBudget(scanBudget);
+          if (scanBudget <= 0) {
+            aiDeferredReason = "daily";
+            aiBudgetExhausted = true;
+            state.scan.aiPending = aiJobs.length;
+            for (const job of aiJobs) job.llmBudgetExceeded = true;
+            setScanMessage((t) => t("今日 AI 预算已用完（{0}/{1}），本次仅规则分析", [state.usage.budgetUsed, state.settings.dailyAiCallLimit]));
+            logWarn("[super-kanban] daily AI budget exhausted; rules only this scan");
+          } else {
+            state.scan.phase = "ai";
+            setScanMessage((t) => t("AI 研判 {0} 个会话（预算 {1}）…", [aiJobs.length, scanBudget]));
+            broadcastScan(true);
+            // Wall-clock guard for the whole AI stage: a slow/retrying provider
+            // must never keep the scan mutex for hours. Use an unref'd timer
+            // instead of AbortSignal.timeout so the timer is released promptly.
+            const aiDeadline = Date.now() + aiScanMaxMsValue;
+            const phaseTimeoutCtrl = new AbortController();
+            const phaseTimer = setTimeout(() => phaseTimeoutCtrl.abort(), Math.max(1, Math.ceil(aiScanMaxMsValue)));
+            phaseTimer.unref?.();
+            const modelAbort = scanModelAbort = new AbortController();
+            dispatchedRoute = aiRouteKey(route);
+            const phaseSignal = AbortSignal.any([scanAbort.signal, modelAbort.signal, phaseTimeoutCtrl.signal]);
+            try {
+            for (let index = 0; index < aiJobs.length; index += MAX_AI_CONCURRENCY) {
+              if (scanCancel || stopped || modelAbort.signal.aborted) break;
+              if (Date.now() >= aiDeadline) {
+                aiDeferredReason = "time";
+                logWarn("[super-kanban] AI stage wall-clock limit reached; remaining sessions deferred");
+                break;
+              }
+              // Budget accounting uses analyzer attempts (failed analyses count
+              // against the budget too), not just successful calls.
+              if (readAnalyzerBudget().calls >= scanBudget) {
+                aiDeferredReason = dailyCapped ? "daily" : "budget";
+                aiBudgetExhausted = true;
+                logWarn("[super-kanban] per-scan AI budget exhausted; remaining sessions deferred");
+                break;
+              }
+              const batch = aiJobs.slice(index, index + MAX_AI_CONCURRENCY).filter(isAiCandidate);
+              await Promise.all(
+                batch.map(async (job) => {
+                  // Resolve citations against the same log that supplied the
+                  // digest, never another version's seqs. Only in-flight AI
+                  // jobs hold a full parse (not every eligible scan session).
+                  let parsed;
+                  try {
+                    parsed = await readScanLog(job.meta, phaseSignal);
+                  } catch (error) {
+                    if (!phaseSignal.aborted) {
+                      recordScanFailure(job.meta, "read", error?.message);
+                      job.needsFreshRead = true;
+                    }
+                    return;
+                  }
+                  if (parsed.sigKey !== job.meta.sigKey) {
+                    job.needsFreshRead = true;
+                    return;
+                  }
+                  if (phaseSignal.aborted || !isAiCandidate(job)) return;
+                  const result = await analyzer.analyze({
+                    provider: route.provider,
+                    model: route.model,
+                    digest: job.digest,
+                    existingTasks: promptCandidateTasks(job.meta, taskIndex.bySession(job.meta.id)),
+                    signal: phaseSignal,
+                  });
+                  if (result.ok) {
+                    // A settings change may arrive just as an in-flight stream returns.
+                    if (!modelAbort.signal.aborted) {
+                      const citationSource = { ...parsed, evidence: source.collectEvidence(parsed) };
+                      job.llm = {
+                        model: result.model, provider: result.provider, ignore: result.ignore,
+                        tasks: result.ignore ? [] : result.tasks
+                          .slice(0, 10) // maximum maxTasksPerSession; recheck the current setting at apply
+                          .map((raw) => normalizeAnalysis(raw, citationSource, { engine: "llm", model: result.model || "" })),
+                      };
+                    }
+                    state.scan.aiCalls += 1;
+                  } else if (result.code === "budget-storage") {
+                    aiDeferredReason = "storage";
+                  } else if (result.code === "budget") {
+                    // Fix the mixed case: a budget hit alone must still emit the
+                    // "budget used up" hint even when other calls failed.
+                    aiBudgetExhausted = true;
+                  } else if (result.code !== "aborted") {
+                    aiFailureCount += 1;
+                    // Defer cooldown metadata as well as successful verdicts.
+                    // A failed call on an old log must not throttle its replacement.
+                    job.failedRoute = route;
+                    logWarn("[super-kanban] LLM analysis degraded to rules");
+                  }
+                }),
+              );
+              checkScanRoute();
+              const spent = readAnalyzerBudget();
+              state.scan.aiBudgetUsed = spent.calls;
+              state.scan.aiAttempts = spent.attempts;
+              state.scan.tokens = spent.tokens;
+              state.scan.aiDailyUsed = state.usage.budgetUsed;
+              // Attribute telemetry to batch completion day; the actual budget
+              // units were already reserved separately on their dispatch days.
+              const deltaCalls = Math.max(0, state.scan.aiCalls - scanUsageRecorded.calls);
+              const deltaAttempts = Math.max(0, spent.attempts - scanUsageRecorded.attempts);
+              const deltaTokens = Math.max(0, spent.tokens - scanUsageRecorded.tokens);
+              if (deltaCalls || deltaAttempts || deltaTokens) {
+                recordUsage({ calls: deltaCalls, attempts: deltaAttempts, tokens: deltaTokens });
+                scanUsageRecorded.calls += deltaCalls;
+                scanUsageRecorded.attempts += deltaAttempts;
+                scanUsageRecorded.tokens += deltaTokens;
+              }
+              setScanMessage((t) => t("AI 研判 {0}/{1} 个会话（今日 {2}/{3}）…", [state.scan.aiBudgetUsed, aiJobs.length, state.usage.budgetUsed, state.settings.dailyAiCallLimit]));
+              broadcastScan();
+              if (aiDeferredReason === "storage") break;
+              if (modelAbort.signal.aborted || phaseTimeoutCtrl.signal.aborted) {
+                aiDeferredReason = modelAbort.signal.aborted ? "settings" : "time";
+                break;
+              }
+            }
+            } finally {
+              clearTimeout(phaseTimer);
+            }
+          }
+          const budgetAfter = readAnalyzerBudget();
+          state.scan.aiBudgetUsed = budgetAfter.calls;
+          state.scan.aiDailyUsed = state.usage.budgetUsed;
+          state.scan.aiAttempts = budgetAfter.attempts;
+          state.scan.tokens = budgetAfter.tokens;
+          state.scan.aiPending = state.settings.aiEnabled ? aiJobs.filter((job) => !job.llm && isAiCandidate(job)).length : 0;
+          if (!aiDeferredReason && state.scan.aiPending && dailyAiRemaining() <= 0) aiDeferredReason = "daily";
+          else if (!aiDeferredReason && aiBudgetExhausted) aiDeferredReason = dailyCapped ? "daily" : "budget";
+          state.scan.aiDeferredReason = aiDeferredReason;
+        }
+      }
+    }
+
+    // Phase C: merge analyses into the board.
+    if (!stopped && !scanCancel) {
+      state.scan.phase = "apply";
+      state.scan.applyTotal = analysisJobs.length;
+      setScanMessage((t) => t("正在更新看板…"));
+      broadcastScan(true);
+    }
+    // Results from a finished call can still be queued when another batch changes route.
+    checkScanRoute();
+    let addedReviews = 0;
+    yieldAt = performance.now() + SCAN_SLICE_MS;
+    for (const job of analysisJobs) {
+      if (performance.now() >= yieldAt) {
+        await new Promise(setImmediate);
+        yieldAt = performance.now() + SCAN_SLICE_MS;
+        checkScanRoute();
+      }
+      if (stopped || scanCancel) break;
+      const { meta, rules, context } = job;
+      const currentSource = !job.needsFreshRead && await scanSourceStillCurrent(meta);
+      if (stopped || scanCancel) break;
+      if (job.llm) checkScanRoute();
+      if (job.llm && scanModelAbort?.signal.aborted) {
+        job.llm = null;
+        state.scan.aiDeferredReason = "settings";
+        if (state.settings.aiEnabled && isAiCandidate(job)) state.scan.aiPending += 1;
+      }
+      state.scan.applyProcessed += 1;
+      broadcastScan();
+      // The user may delete, ignore or move a session out of scope during either await.
+      if (!isEligibleForAutoTask(meta, cutoff)) continue;
+      if (!currentSource) {
+        // Preserve the pending marker (including if a live notification has
+        // already published a newer parse). Never record the old verdict,
+        // deterministic fields, ignore/cooldown, or review on the new version.
+        const entry = cache.sessions[meta.id];
+        if (entry && entry.sigKey === meta.sigKey) entry.pendingApply = true;
+        if (!scanDetails.failures.has(meta.id)) recordScanFailure(meta, "apply", "session-changed");
+        if (job.llm && state.settings.aiEnabled && isAiCandidate(job)) state.scan.aiPending += 1;
+        continue;
+      }
+      let changes;
+      try {
+        if (job.failedRoute) markAiError(meta, job.failedRoute);
+        const bound = taskIndex.bySession(meta.id);
+        if (isSupportingSession(bound, meta.id)) {
+          const analysis = rules.tasks[0];
+          if (updateSupportingSession(bound, meta, context, analysis?.evidence || [])) changes = { updated: [bound.id] };
+        } else if (job.llm?.ignore || (!job.llm && job.cachedIgnore)) {
+          if (job.llm?.ignore) applyAiMeta(meta, { digestBytes: job.digestBytes, ignored: true });
+          // Review bookkeeping still advances for the observed turn.
+        } else if (job.llm) {
+          const llmModel = job.llm.model || "";
+          const llmProvider = job.llm.provider || null;
+          const normalized = job.llm.tasks
+            .slice(0, Math.max(1, state.settings.maxTasksPerSession || 3))
+            .filter(Boolean)
+            .map((analysis) => ({
+              ...analysis,
+              evidence: mergeTaskEvidence(analysis.evidence, rules.tasks?.[0]?.evidence || []),
+              keyFacts: mergeKeyFacts(analysis.keyFacts, rules.tasks?.[0]?.keyFacts || []),
+            }));
+          if (normalized.length > 0) {
+            changes = applyAnalysisList(normalized, meta, {
+              engine: "llm",
+              model: llmModel,
+              provider: llmProvider,
+              rules,
+              context,
+            }, taskIndex);
+          } else {
+            changes = applyAnalysisList(rules.tasks, meta, {
+              engine: "rules",
+              model: "",
+              provider: null,
+              rules,
+              context,
+            }, taskIndex);
+          }
+          applyAiMeta(meta, { digestBytes: job.digestBytes });
+        } else {
+          // No AI this round (gated / low-value / budget / failure): never
+          // downgrade an existing LLM verdict — only refresh deterministic v2
+          // fields (sessionContext/artifacts/subtasks/progress).
+          if (bound?.ai?.engine === "llm") {
+            if (refreshTaskDeterministic(bound, meta, context)) changes = { updated: [bound.id] };
+          } else {
+            changes = applyAnalysisList(rules.tasks, meta, {
+              engine: "rules",
+              model: "",
+              provider: null,
+              rules,
+              context,
+            }, taskIndex);
+          }
+        }
+        if (changes) {
+          for (const id of changes.created || []) scanDetails.created.add(id);
+          for (const id of changes.updated) if (!scanDetails.created.has(id)) scanDetails.updated.add(id);
+          state.scan.updatedTasks = scanDetails.updated.size;
+          state.scan.newTasks = scanDetails.created.size;
+          if (changes.updated.length || changes.created?.length) schedulePersist();
+        }
+        delete cache.sessions[meta.id].pendingApply;
+      } catch {
+        recordScanFailure(meta, "apply");
+        logWarn("[super-kanban] could not apply a session result");
+      }
+      // A turn that ended since the last scan pins its review card, whether or
+      // not the analysis produced a field change. Accepted cards are skipped.
+      if (!scanCancel && markScanReview(meta, taskIndex.reviewOwner)) {
+        addedReviews += 1;
+        schedulePersist();
+      }
+    }
+
+    // Independent of parent AI/rule jobs: a child can finish long after its
+    // parent was last written. This updates existing cards only, once per parent.
+    await refreshChildEvidence(childGroups, discoveredById, taskIndex, cutoff, workspaceId);
+    if (addedReviews > 0) emitChanged("turn-end", addedReviews);
+    // Repair cards that earlier scans created for a plugin's own maintenance
+    // sessions (they used to look like ordinary top-level sessions). Their
+    // source session is re-classified above, so the card has no owner meaning
+    // and must go; the sessions are suppressed so no later scan rebuilds them.
+    if (!targets && !workspaceId && !scanCancel && discovery.complete) {
+      scanRetiredMaintenanceCards = retireMaintenanceCards(state.scan.processed, discoveredById) + retireStaleReviewAttention();
+    }
+    // Phase D: also sync connected external local tools in scope so one scan refreshes everything.
+    if (!scanCancel && !targets) {
+      try {
+        const { updated, issues } = await localSources.refreshConnectedForScan(workspaceId, scanAbort.signal, { automatic: !state.scan.manual });
+        state.scan.externalSourceIssues = issues;
+        for (const id of updated) if (!scanDetails.created.has(id)) scanDetails.updated.add(id);
+        state.scan.updatedTasks = scanDetails.updated.size;
+      } catch {
+        if (!scanCancel) state.scan.externalSourceIssues = [{ tool: null, status: "failed", reason: "unreadable", count: 1 }];
+      }
+    }
+    // Phase D: persist derived board data + the human-readable scan conclusion.
+    if (!targets && !workspaceId && discovery.complete) pruneCache(discovery.sessions);
+    const workspaces = new Map(discovery.complete ? [] : state.workspaces.map((workspace) => [workspace.id, workspace]));
+    for (const workspace of discovery.workspaces) workspaces.set(workspace.id, workspace);
+    const workspaceSessions = new Map(discovery.complete ? [] : sessionsById);
+    for (const entry of discovery.sessions) workspaceSessions.set(entry.id, sessionsById.get(entry.id) ?? entry);
+    state.workspaces = computeWorkspaces([...workspaces.values()], [...workspaceSessions.values()]);
+    if (scanCancel) {
+      setScanMessage((t) => t("扫描已取消"));
+    } else {
+      setScanMessage((t) => buildScanMessage(t, {
+        lowValueSkipped,
+        unavailableRoute,
+        aiDeferredReason,
+        aiBudget: state.scan.aiBudget,
+        aiPending: state.scan.aiPending,
+        aiFailureCount,
+      }) + (discovery.inaccessible ? t(" · 部分会话目录无法读取，请检查后重试") : ""));
+      scanHasConclusion = true;
+    }
+    broadcastScan(true);
+    // Cache entries for sessions that were never parsed keep their old meta.
+    for (const discovered of discoverySessions) {
+      if (!cache.sessions[discovered.id]) {
+        cache.sessions[discovered.id] = { sigKey: discovered.sigKey, meta: hydrateMeta(discovered), unparsed: true };
+      }
+    }
+  }
+
+  function hydrationSafe(discovered) {
+    try {
+      return hydrateMeta(discovered);
+    } catch {
+      return null;
+    }
+  }
+
+  function pruneCache(discoveredSessions) {
+    const alive = new Set(discoveredSessions.map((session) => session.id));
+    for (const id of Object.keys(cache.sessions)) if (!alive.has(id)) delete cache.sessions[id];
+    for (const [id, meta] of sessionsById) if (!alive.has(id)) sessionsById.delete(id);
+  }
+
+  /* ------------------------------ merge ---------------------------- */
+
+  function attachSession(task, meta, evidenceCount) {
+    const entry = sessionEntryFromMeta(meta, evidenceCount);
+    const existing = task.sessions.find((session) => session.id === entry.id);
+    if (existing) {
+      existing.title = entry.title;
+      existing.seqEnd = entry.seqEnd;
+      existing.evidenceCount = entry.evidenceCount;
+    } else if (task.sessions.length < MAX_SESSIONS_PER_TASK) {
+      task.sessions.push(entry);
+    }
+  }
+
+  function resolveGeneratedTask(sessionId, index, taskIndex) {
+    // A previously unlinked task can still own the old generated ID.
+    // Find a free ID or one already associated with this source.
+    let attempt = 0;
+    for (;;) {
+      const id = stableTaskId(attempt === 0 ? sessionId : `${sessionId}:replacement:${attempt}`, index);
+      const task = taskIndex.byId(id);
+      if (!task || task.primarySessionId === sessionId || task.sessions?.some((item) => item.id === sessionId)) {
+        return { id, task };
+      }
+      attempt += 1;
+    }
+  }
+
+  function updateSupportingSession(task, meta, context, evidence) {
+    const snapshot = () => JSON.stringify([task.artifacts, task.evidence, task.sessions, task.lastActivityAt]);
+    const before = snapshot();
+    if (!(task.lockedFields || []).includes("artifacts")) task.artifacts = mergeArtifacts(task.artifacts, context.artifacts);
+    task.evidence = mergeTaskEvidence(evidence, task.evidence);
+    attachSession(task, meta, evidence?.length || 0);
+    refreshSessionEvidenceCounts(task);
+    task.lastActivityAt = Math.max(task.lastActivityAt || 0, meta.lastActivityAt || 0);
+    if (snapshot() === before) return false;
+    touchTask(task);
+    return true;
+  }
+
+  function applyAnalysisList(analyses, meta, options, taskIndex) {
+    const updated = [];
+    const created = [];
+    const bound = taskIndex.bySession(meta.id);
+    const explicit = isSupportingSession(bound, meta.id) ||
+      bound?.origin === "manual" || bound?.sessions?.some((session) => session.id === meta.id && session.linkedByUser);
+    const deletedSlots = new Set();
+    if (!explicit && bound && splitPrimary(bound) === meta.id) {
+      for (const entry of state.recovery) {
+        if (recordedSibling(entry, bound)) deletedSlots.add(entry.task.id);
+      }
+    }
+    (explicit ? analyses.slice(0, 1) : analyses).forEach((analysis, index) => {
+      const slot = resolveGeneratedTask(meta.id, index, taskIndex);
+      if (!slot.task && deletedSlots.has(slot.id)) return;
+      // Restoring slot 0 can place it after its siblings in board order.
+      // The first analysis still belongs to slot 0, not whichever is first.
+      const useBound = index === 0 && bound && (explicit || !slot.task || splitPrimary(slot.task) !== meta.id);
+      const { id, task: target } = useBound ? { id: bound.id, task: bound } : slot;
+      if (target) {
+        const before = target.updatedAt;
+        const primaryBefore = target.primarySessionId;
+        if (isSupportingSession(target, meta.id)) {
+          updateSupportingSession(target, meta, options.context, analysis.evidence);
+        } else {
+          try {
+            updateTaskFromAnalysis(target, analysis, meta, options);
+          } finally {
+            // Adopting a legacy task can change which of its sessions owns review.
+            if (target.primarySessionId === meta.id && !primaryBefore) taskIndex.invalidate();
+          }
+        }
+        if (target.updatedAt !== before) updated.push(target.id);
+      } else {
+        taskIndex.add(createTaskFromAnalysis(analysis, meta, id, options));
+        created.push(id);
+      }
+    });
+    return { created, updated };
+  }
+
+  /**
+   * `task.ai` provenance. LLM verdicts record the requested provider+model;
+   * rules verdicts keep an empty model and a null provider (the deprecated
+   * `settings.model` is never attributed to a rules result).
+   */
+  function analysisAiInfo(analysis, { engine, model, provider } = {}) {
+    const isLlm = engine === "llm";
+    return {
+      analyzedAt: new Date().toISOString(),
+      model: isLlm ? String(model || "") : "",
+      provider: isLlm && typeof provider === "string" && provider ? provider : null,
+      confidence: Number.isFinite(analysis.confidence) ? analysis.confidence : null,
+      reason: analysis.reason || "",
+      engine,
+    };
+  }
+
+  function trustedAnalysis(analysis, options) {
+    const rules = options.rules?.tasks?.[0];
+    if (!rules || options.engine !== "llm") return analysis;
+    if (analysis.status !== "done" || rules.completionBasis) {
+      return { ...analysis, attention: analysis.status === "done" ? null : rules.attention, completionBasis: rules.completionBasis };
+    }
+    if (rules.staleCompleted) {
+      return {
+        ...analysis,
+        status: "done",
+        progress: 100,
+        attention: null,
+        completionBasis: "history_completed",
+      };
+    }
+    if (Number(rules.daysIdle) > STALE_SESSION_DAYS) {
+      return {
+        ...analysis,
+        status: rules.status === "blocked" ? "blocked" : "backlog",
+        progress: rules.progress,
+        attention: rules.attention ?? null,
+        completionBasis: null,
+      };
+    }
+    return {
+      ...analysis,
+      status: rules.status === "blocked" ? "blocked" : "in_progress",
+      progress: rules.progress,
+      attention: rules.attention || "review",
+      completionBasis: null,
+      reason: t("{0}；等待完成依据", [analysis.reason || t("AI 建议完成")]),
+    };
+  }
+
+  function createTaskFromAnalysis(analysis, meta, taskId, options) {
+    analysis = trustedAnalysis(analysis, options);
+    const nowIso = new Date().toISOString();
+    const context = options.context || {};
+    const subtasks = mergeSubtasks(analysis.subtasks || [], context.subtasks || []);
+    const progress = progressFromSubtasks(subtasks) ?? (Number.isFinite(analysis.progress) ? analysis.progress : null);
+    const goal = goalObjectFor(analysis, context, analysis.status);
+    const task = {
+      id: taskId,
+      title: clipText(analysis.title, TITLE_TEXT_LIMIT),
+      goal,
+      status: STATUSES.includes(analysis.status) ? analysis.status : "backlog",
+      progress,
+      attention: analysis.attention || null,
+      completionBasis: analysis.completionBasis || null,
+      priority: PRIORITIES.includes(analysis.priority) ? analysis.priority : "P2",
+      tags: Array.isArray(analysis.tags) ? analysis.tags.slice(0, TAG_LIMIT) : [],
+      origin: "auto",
+      projectId: defaultProjectForWorkspace(meta.workspaceId)?.id || null,
+      workspaceId: meta.workspaceId || null,
+      workspaceTitle: meta.workspaceTitle || null,
+      workspacePath: meta.workspacePath || null,
+      sessions: [sessionEntryFromMeta(meta, (analysis.evidence || []).length)],
+      primarySessionId: meta.id,
+      keyFacts: mergeKeyFacts(analysis.keyFacts || [], []),
+      subtasks,
+      artifacts: mergeArtifacts(context.artifacts || [], []),
+      sessionContext: context.sessionContext ? { ...context.sessionContext } : null,
+      issues: analysis.issues || [],
+      nextSteps: analysis.nextSteps || [],
+      milestones: analysis.milestones || [],
+      evidence: mergeTaskEvidence(analysis.evidence),
+      ai: analysisAiInfo(analysis, options),
+      lockedFields: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastActivityAt: meta.lastActivityAt || Date.now(),
+      archived: false,
+      history: [],
+    };
+    closeSubtasksForDoneTask(task);
+    syncProgressFromSubtasks(task);
+    if (task.status === "done" && trustedUnfinishedSubtasks(task).length === 0) task.progress = 100;
+    syncGoalStatus(task);
+    refreshSessionEvidenceCounts(task);
+    pushHistory(task, {
+      kind: "create",
+      by: "ai",
+      note: t("{0} 引擎从会话「{1}」自动建卡", [options.engine, clipText(meta.title || meta.id, 40)]),
+    });
+    truncateTask(task);
+    state.tasks.push(task);
+    return task;
+  }
+
+  function updateTaskFromAnalysis(task, analysis, meta, options) {
+    const before = options.engine === "rules" && !options.explicit ? JSON.stringify(task) : null;
+    analysis = trustedAnalysis(analysis, options);
+    if (task.acceptanceCriteria && task.status !== "done" && analysis.status === "done") {
+      analysis = { ...analysis, status: "in_progress", attention: "acceptance", completionBasis: null };
+    }
+    const locked = new Set(Array.isArray(task.lockedFields) ? task.lockedFields : []);
+    const context = options.context || {};
+    if (task.origin === "manual" && !options.explicit) {
+      for (const field of ["title", "goal", "priority", "tags", "status", "progress"]) locked.add(field);
+    }
+    let otherChanged = false;
+    const setField = (field, value) => {
+      if (locked.has(field)) return false;
+      if (value === undefined || value === null) return false;
+      const current = task[field];
+      const same = Array.isArray(value) && Array.isArray(current) ? JSON.stringify(value) === JSON.stringify(current) : current === value;
+      if (same) return false;
+      task[field] = value;
+      return true;
+    };
+
+    const titleBefore = task.title;
+    if (canAnalysisUpdateTitle(task, meta, options)) setField("title", clipText(analysis.title, TITLE_TEXT_LIMIT));
+    syncTaskTitleFromSession(task, meta);
+    if (task.title !== titleBefore) otherChanged = true;
+    if (setField("priority", PRIORITIES.includes(analysis.priority) ? analysis.priority : undefined)) otherChanged = true;
+    if (setField("tags", Array.isArray(analysis.tags) ? analysis.tags.slice(0, TAG_LIMIT) : undefined)) otherChanged = true;
+    const manualIssues = (task.issues || []).filter((issue) => issue.source === "manual");
+    const { issues } = mergeTaskIssues(manualIssues, analysis.issues, task.resolvedIssues);
+    if (setField("issues", issues)) otherChanged = true;
+    if (setField("nextSteps", analysis.nextSteps)) otherChanged = true;
+    if (!locked.has("milestones") && Array.isArray(analysis.milestones) && analysis.milestones.length > 0) {
+      task.milestones = analysis.milestones;
+    }
+    if (!locked.has("keyFacts") && Array.isArray(analysis.keyFacts) && analysis.keyFacts.length > 0) {
+      const nextFacts = mergeKeyFacts(analysis.keyFacts, (task.keyFacts || []).slice(0, 2));
+      if (JSON.stringify(nextFacts) !== JSON.stringify(task.keyFacts || [])) {
+        task.keyFacts = nextFacts;
+        otherChanged = true;
+      }
+    }
+
+    if (!locked.has("goal")) {
+      const nextGoal = context.sessionGoal?.text
+        ? goalObjectFor(analysis, context, analysis.status)
+        : { ...(task.goal || { text: "", status: "none", source: "task" }) };
+      if (!context.sessionGoal?.text && analysis.goalText) {
+        nextGoal.text = clipText(analysis.goalText, GOAL_TEXT_LIMIT);
+        nextGoal.source = "task";
+      }
+      nextGoal.status = nextGoal.text ? (analysis.status === "done" ? "done" : nextGoal.status === "done" ? "done" : "active") : "none";
+      if (JSON.stringify(nextGoal) !== JSON.stringify(task.goal)) {
+        task.goal = nextGoal;
+        otherChanged = true;
+      }
+    }
+
+    // Subtasks: AI/rule subtasks + deterministic todo import + the user's items.
+    // User-managed items always win; previously imported todo items are kept so a
+    // re-analysis that returns no subtasks cannot silently wipe them.
+    if (!locked.has("subtasks")) {
+      const manual = (task.subtasks || []).filter(isUserSubtask);
+      const deterministic = (task.subtasks || []).filter((subtask) => subtask.source === "todo" && !isUserSubtask(subtask));
+      const mergedSubtasks = mergeSubtasks(analysis.subtasks || [], context.subtasks || [], deterministic, manual);
+      if (JSON.stringify(mergedSubtasks) !== JSON.stringify(task.subtasks || [])) {
+        task.subtasks = mergedSubtasks;
+        otherChanged = true;
+      }
+    }
+    // Artifacts: deterministic union (deliverables + write/edit paths).
+    if (!locked.has("artifacts")) {
+      const mergedArtifacts = mergeArtifacts(context.artifacts || [], task.artifacts || []);
+      if (JSON.stringify(mergedArtifacts) !== JSON.stringify(task.artifacts || [])) {
+        task.artifacts = mergedArtifacts;
+        otherChanged = true;
+      }
+    }
+    if (context.sessionContext && (!task.sessionContext || task.primarySessionId === meta.id)) {
+      task.sessionContext = { ...task.sessionContext, ...context.sessionContext };
+    }
+
+    const subtaskProgress = progressFromSubtasks(task.subtasks);
+    if (!locked.has("progress") && subtaskProgress !== null) {
+      const previous = task.progress;
+      if (previous !== subtaskProgress) {
+        task.progress = subtaskProgress;
+        if (previous === null || previous === undefined || Math.abs(subtaskProgress - previous) >= 5) {
+          pushHistory(task, { kind: "progress", from: previous, to: subtaskProgress, by: "ai", note: t("按子任务完成率更新") });
+        }
+      }
+    } else {
+      const nextProgress = Number.isFinite(analysis.progress) ? analysis.progress : null;
+      if (!locked.has("progress")) {
+        const previous = task.progress;
+        if (previous !== nextProgress) {
+          const delta = previous === null || previous === undefined ? 100 : Math.abs(nextProgress - previous);
+          task.progress = nextProgress;
+          if (delta >= 5) {
+            pushHistory(task, { kind: "progress", from: previous, to: nextProgress, by: "ai", note: t("{0} 研判", [options.engine]) });
+          }
+        }
+      }
+    }
+    if (!locked.has("status") && STATUSES.includes(analysis.status) && analysis.status !== task.status) {
+      const from = task.status;
+      task.status = analysis.status;
+      pushHistory(task, { kind: "status", from, to: analysis.status, by: "ai", note: t("{0} 研判", [options.engine]) });
+    }
+    // Trust rule: an AI/rule "done" may never silently finish user-owned work.
+    // Unfinished manual subtasks (or a locked subtask list) keep the card
+    // in_progress; the proposal is preserved in history instead.
+    if (keepInProgressForUnfinishedUserWork(task, options.engine)) otherChanged = true;
+    if (closeSubtasksForDoneTask(task)) otherChanged = true;
+    syncProgressFromSubtasks(task);
+    if (task.status === "done" && !locked.has("progress") && trustedUnfinishedSubtasks(task).length === 0) {
+      task.progress = 100;
+    }
+    if (syncGoalStatus(task)) otherChanged = true;
+    if (otherChanged) {
+      pushHistory(task, {
+        kind: "ai",
+        by: "ai",
+        note: t("{0} 更新了{1}研判字段", [options.engine, options.engine === "llm" ? " AI" : ""]),
+      });
+    }
+
+    // Evidence is derived state and always refreshed (it is what makes cards traceable).
+    if (Array.isArray(analysis.evidence) && analysis.evidence.length > 0) {
+      const supportingIds = new Set(task.sessions.filter((session) => session.id !== meta.id).map((session) => session.id));
+      const childIds = new Set(parentToChildren.get(meta.id) || []);
+      const supportingEvidence = (task.evidence || []).filter((item) =>
+        supportingIds.has(item.sessionId) ||
+        childIds.has(item.sessionId) ||
+        (typeof item.id === "string" && item.id.endsWith("_subagent")),
+      );
+      task.evidence = mergeTaskEvidence(analysis.evidence, [...(options.rules?.tasks?.[0]?.evidence || []), ...supportingEvidence]);
+    }
+    attachSession(task, meta, (analysis.evidence || []).length);
+    if (!task.primarySessionId) task.primarySessionId = meta.id;
+    if (!task.workspaceId && meta.workspaceId) {
+      task.workspaceId = meta.workspaceId;
+      task.workspaceTitle = meta.workspaceTitle;
+      task.workspacePath = meta.workspacePath;
+    }
+    const ai = analysisAiInfo(analysis, options);
+    task.ai = before === null ? ai : { ...ai, analyzedAt: task.ai?.analyzedAt ?? null };
+    const waitingOnUserWork = analysis.attention === "acceptance" && trustedUnfinishedSubtasks(task).length > 0;
+    task.attention = task.status === "done" || waitingOnUserWork ? null : analysis.attention || null;
+    task.completionBasis = task.status === "done" ? (locked.has("status") ? task.completionBasis || null : analysis.completionBasis || null) : null;
+    task.lastActivityAt = Math.max(task.lastActivityAt || 0, meta.lastActivityAt || 0);
+    truncateTask(task);
+    refreshSessionEvidenceCounts(task);
+    if (before !== null && JSON.stringify(task) === before) return task;
+    task.ai.analyzedAt = ai.analyzedAt;
+    touchTask(task);
+    return task;
+  }
+
+  /* ------------------------------ commands ------------------------- */
+
+  function requireTask(payload) {
+    const id = typeof payload.id === "string" ? payload.id : "";
+    const task = state.tasks.find((candidate) => candidate.id === id);
+    if (!task) throw notFound("task-not-found");
+    return task;
+  }
+
+  function checkRevision(task, expectedUpdatedAt, label = t("任务")) {
+    if (typeof expectedUpdatedAt === "string" && expectedUpdatedAt !== task.updatedAt) {
+      throw Object.assign(new Error(t("{0}已更新，请核对最新内容后再操作", [label])), { code: "revision-conflict" });
+    }
+  }
+
+  function normalizedStatus(value, fallback) {
+    return STATUSES.includes(value) ? value : fallback;
+  }
+
+  /**
+   * Snapshot of the user-editable fields. An auto card only loses its `auto`
+   * identity (and with it duplicate-merge eligibility) when this snapshot really
+   * changes — an empty patch, repeated values or a no-op reorder must not count.
+   */
+  function editableSnapshot(task) {
+    return JSON.stringify([
+      task.title,
+      task.goal,
+      task.acceptanceCriteria,
+      task.projectId,
+      task.notes,
+      task.dueDate,
+      task.status,
+      task.progress,
+      task.priority,
+      task.tags,
+      task.nextSteps,
+      task.issues,
+      task.milestones,
+      task.lockedFields,
+    ]);
+  }
+
+  function normalizedPriority(value, fallback) {
+    return PRIORITIES.includes(value) ? value : fallback;
+  }
+
+  function workspaceFromPayload(payload) {
+    if (typeof payload.workspaceId !== "string" || !payload.workspaceId) return null;
+    const workspace = boardWorkspaces().find((item) => item.id === payload.workspaceId);
+    return workspace || null;
+  }
+
+  function defaultProjectForWorkspace(workspaceId) {
+    return workspaceId ? state.projects.find((project) => !project.archived && project.workspaceId === workspaceId) : null;
+  }
+
+  function projectAssignment(value, current = null) {
+    if (value === null || value === "") return null;
+    const project = state.projects.find((item) => item.id === value);
+    if (!project || (project.archived && project.id !== current)) throw badRequest(t("请选择可用项目"));
+    return project.id;
+  }
+
+  function planningDate(value) {
+    if (value === null || value === "") return null;
+    const normalized = dateOnly(value);
+    if (!normalized) throw badRequest(t("请选择有效的到期日"));
+    return normalized;
+  }
+
+  function planningNotes(value) {
+    if (typeof value !== "string") throw badRequest(t("备注必须为文本"));
+    return notesText(value);
+  }
+
+  function updateProject(project, patch) {
+    const next = { ...project };
+    if (Object.hasOwn(patch, "name")) next.name = clipText(typeof patch.name === "string" ? patch.name.trim() : "", PROJECT_NAME_LIMIT);
+    if (!next.name) throw badRequest(t("请输入项目名称"));
+    if (Object.hasOwn(patch, "notes")) next.notes = planningNotes(patch.notes);
+    if (Object.hasOwn(patch, "dueDate")) next.dueDate = planningDate(patch.dueDate);
+    if (typeof patch.archived === "boolean") next.archived = patch.archived;
+    if (Object.hasOwn(patch, "workspaceId") && patch.workspaceId !== next.workspaceId) {
+      const workspace = workspaceFromPayload(patch);
+      if (patch.workspaceId && !workspace) throw badRequest(t("请选择可用工作区"));
+      next.workspaceId = workspace?.id || null;
+    }
+    const other = defaultProjectForWorkspace(next.workspaceId);
+    if (!next.archived && other && other.id !== next.id) throw conflict(t("该工作区已指定其他项目，请先调整自动归入设置"));
+    if (Object.keys(next).every((field) => Object.is(next[field], project[field]))) return project;
+    touchTask(next);
+    Object.assign(project, next);
+    return project;
+  }
+
+  function metaForSessionId(sessionId) {
+    if (!sessionId) return null;
+    const known = sessionsById.get(sessionId);
+    if (known) return known;
+    const cached = cache.sessions[sessionId]?.meta;
+    if (cached) return cached;
+    return null;
+  }
+
+  function applySessionIndex(discovery) {
+    if (stopped) return;
+    if (discovery.complete) {
+      parentToChildren = indexSessionChildren(discovery.childToParent || []);
+      sessionsById = new Map();
+    }
+    for (const discovered of discovery.sessions) sessionsById.set(discovered.id, hydrateMeta(discovered));
+    if (!state.workspaces.length) {
+      state.workspaces = computeWorkspaces(discovery.workspaces, [...sessionsById.values()]);
+    }
+  }
+
+  // Capture scalars rather than keeping a mutable board snapshot while the
+  // worker/model runs. Recheck before spending tokens and again at commit.
+  function manualSessionTarget(payload, analyzing) {
+    const targetId = (task) => task.primarySessionId || (analyzing && task.sessions?.[0]?.id) || "";
+    const initial = requireTask(payload);
+    checkRevision(initial, payload.expectedUpdatedAt);
+    const updatedAt = initial.updatedAt, id = targetId(initial);
+    if (!id) throw badRequest("task-has-no-session");
+    function current() {
+      const task = requireTask(payload);
+      if (task.updatedAt !== updatedAt || targetId(task) !== id) {
+        throw Object.assign(new Error(analyzing ? t("研判期间任务已更新，请重新研判")
+          : t("{0}已更新，请核对最新内容后再操作", [t("任务")])), { code: "revision-conflict" });
+      }
+      return task;
+    }
+    let indexed, input;
+    function sessionChanged() {
+      throw Object.assign(new Error(t("{0}已更新，请核对最新内容后再操作", [t("会话")])), { code: "revision-conflict" });
+    }
+    function check() {
+      const task = current();
+      const live = metaForSessionId(id);
+      if (!live || live.file !== indexed.file || live.workspaceId !== indexed.workspaceId ||
+          live.workspacePath !== indexed.workspacePath || live.workspaceTitle !== indexed.workspaceTitle ||
+          live.goalText !== indexed.goalText || live.goalStatus !== indexed.goalStatus) sessionChanged();
+      return task;
+    }
+    async function locate(signal) {
+      await requestIndex.ensure(signal, true);
+      signal.throwIfAborted();
+      current();
+      indexed = metaForSessionId(id);
+      if (!indexed?.file) throw badRequest("task-has-no-session");
+      input = { ...parseInput(indexed), workspaceId: indexed.workspaceId,
+        workspaceTitle: indexed.workspaceTitle, workspacePath: indexed.workspacePath };
+      return indexed;
+    }
+    async function read(job, signal) {
+      let result;
+      try { result = await sessionReads.read({ ...job, meta: input }, signal); }
+      catch (error) {
+        if (signal.aborted || error?.code) throw error;
+        throw badRequest(`session-parse-failed: ${String(error?.message || error)}`);
+      }
+      signal.throwIfAborted();
+      check();
+      if (result.changed) sessionChanged();
+      return result;
+    }
+    return { locate, read, check };
+  }
+
+  // Explicit mutations retain their synchronous resolution and revision checks.
+  // Concurrent read routes can reuse their discovery, without rewalking the tree.
+  function refreshSessionIndex() {
+    try {
+      requestIndex.publish(requestIndex.ticket(), source.discover());
+    } catch (error) {
+      logWarn(`[super-kanban] refresh session index failed: ${String(error?.message || error)}`);
+    }
+  }
+
+  const localSources = createLocalSourceController({
+    getState: () => state,
+    isStopped: () => stopped,
+    isStateWriteBlocked: () => loaded.stateWriteBlocked,
+    localPreview,
+    boardWorkspaces,
+    workspaceFromPayload,
+    projectAssignment,
+    defaultProjectForWorkspace,
+    updateProject,
+    requireTask,
+    checkRevision,
+    touchTask,
+    commitState,
+    createTask: (payload) => ops["task.create"](payload),
+  });
+
+  const ops = {
+    ...createIdeaCommands({
+      getState: () => state,
+      createTask: (payload) => ops["task.create"](payload),
+      checkRevision,
+      touchTask,
+    }),
+    ...localSources.commands,
+    "project.create"(payload) {
+      const keyed = Object.hasOwn(payload, "requestId");
+      if (keyed && (typeof payload.requestId !== "string" ||
+          !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(payload.requestId))) {
+        throw badRequest(t("项目创建标识无效，请重新打开新建窗口。"));
+      }
+      const id = "p_" + (keyed ? payload.requestId.toLowerCase() : randomUUID());
+      // Compare the original, normalized intent, not the current project: an
+      // edit made in another window after a lost response must not be undone.
+      const input = keyed ? {
+        name: clipText(typeof payload.name === "string" ? payload.name.trim() : "", PROJECT_NAME_LIMIT),
+        notes: Object.hasOwn(payload, "notes") ? planningNotes(payload.notes) : "",
+        dueDate: Object.hasOwn(payload, "dueDate") ? planningDate(payload.dueDate) : null,
+        workspaceId: payload.workspaceId || null,
+        archived: payload.archived === true,
+      } : payload;
+      const createIntent = keyed && createHash("sha256").update(JSON.stringify(["manual-project/v1", id, input])).digest("hex");
+      const existing = keyed && state.projects.find(item => item.id === id);
+      if (existing) {
+        if (existing.createIntent !== createIntent) {
+          throw Object.assign(new Error(t("这次创建标识已有其他记录，请返回项目列表核对。")), { code: "revision-conflict" });
+        }
+        return existing; // An exact replay needs no disk write, revision bump or change event.
+      }
+      // No await between the receipt check and this synchronous transaction.
+      return commitState(() => {
+        const project = updateProject({ id, name: "", notes: "", dueDate: null, workspaceId: null, archived: false }, input);
+        if (keyed) project.createIntent = createIntent;
+        state.projects.push(project);
+        return project;
+      }, "settings", { skipTaskTruncation: true });
+    },
+
+    "project.update"(payload) {
+      const project = state.projects.find((item) => item.id === payload.id);
+      if (!project) throw notFound(t("项目不存在"));
+      checkRevision(project, payload.expectedUpdatedAt, t("项目"));
+      return updateProject(project, payload.patch || {});
+    },
+
+    "task.create"(payload) {
+      const title = typeof payload.title === "string" ? payload.title.trim() : "";
+      if (!title) throw badRequest("title-required");
+      const requestedSessionId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+      // The session index may be empty before the first scan; look the session up
+      // on demand so a manual card can still be bound to its source session.
+      let sessionMeta = metaForSessionId(requestedSessionId);
+      if (!sessionMeta && requestedSessionId) {
+        refreshSessionIndex();
+        sessionMeta = metaForSessionId(requestedSessionId);
+      }
+      const workspace = workspaceFromPayload(payload) || (sessionMeta ? workspaceById(sessionMeta.workspaceId) : null);
+      const nowIso = new Date().toISOString();
+      const task = {
+        id: (() => {
+          let candidate = newManualTaskId(title);
+          while (state.tasks.some((existing) => existing.id === candidate)) candidate = newManualTaskId(title);
+          return candidate;
+        })(),
+        title: clipText(title, TITLE_TEXT_LIMIT),
+        acceptanceCriteria: clipText(typeof payload.acceptanceCriteria === "string" ? payload.acceptanceCriteria.trim() : "", ACCEPTANCE_TEXT_LIMIT),
+        goal: {
+          // Trim like task.update does; an empty goal must end up as status none.
+          text: clipText((typeof payload.goal === "string" ? payload.goal : payload.goal?.text || "").trim(), GOAL_TEXT_LIMIT),
+          status: "active",
+          source: "task",
+        },
+        status: normalizedStatus(payload.status, "backlog"),
+        progress: (() => {
+          const v = payload.progress;
+          const n = typeof v === "number" ? v : (typeof v === "string" && v.trim() !== "" ? Number(v) : NaN);
+          return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : null;
+        })(),
+        priority: normalizedPriority(payload.priority, "P2"),
+        tags: isStringArray(payload.tags) ? payload.tags.slice(0, TAG_LIMIT).map((tag) => clipText(tag, TAG_TEXT_LIMIT)) : [],
+        origin: "manual",
+        projectId: projectAssignment(payload.projectId ?? null),
+        notes: notesText(payload.notes),
+        dueDate: planningDate(payload.dueDate ?? null),
+        workspaceId: workspace?.id || sessionMeta?.workspaceId || null,
+        workspaceTitle: workspace?.title || sessionMeta?.workspaceTitle || null,
+        workspacePath: workspace?.path || sessionMeta?.workspacePath || null,
+        sessions: sessionMeta ? [sessionEntryFromMeta(sessionMeta, 0)] : [],
+        primarySessionId: sessionMeta?.id || null,
+        keyFacts: [],
+        subtasks: [],
+        artifacts: [],
+        sessionContext: sessionMeta ? sessionContextFromMeta(sessionMeta) : null,
+        issues: [],
+        nextSteps: [],
+        milestones: [],
+        evidence: [],
+        ai: null,
+        lockedFields: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        lastActivityAt: sessionMeta?.lastActivityAt || Date.now(),
+        archived: false,
+        history: [],
+      };
+      // Same invariant as AI-created cards: goal.status follows task.status.
+      if (task.status === "done") task.completionBasis = "user";
+      syncGoalStatus(task);
+      if (sessionMeta) {
+        state.suppressedSessions = state.suppressedSessions.filter((id) => id !== sessionMeta.id);
+      }
+      pushHistory(task, { kind: "create", by: "user", note: t("手动创建任务") });
+      state.tasks.push(task);
+      return task;
+    },
+
+    "task.update"(payload) {
+      const task = requireTask(payload);
+      const patch = payload.patch && typeof payload.patch === "object" ? payload.patch : {};
+      checkRevision(task, payload.expectedUpdatedAt);
+      const nextStatus = Object.hasOwn(patch, "status") ? normalizedStatus(patch.status, task.status) : task.status;
+      if (nextStatus !== task.status) assertStatusEditable(task);
+      const beforeEdit = editableSnapshot(task);
+      let otherChanged = false;
+      for (const [field, normalize] of [
+        ["projectId", (value) => projectAssignment(value, task.projectId)],
+        ["notes", planningNotes],
+        ["dueDate", planningDate],
+      ]) {
+        if (!Object.hasOwn(patch, field)) continue;
+        const next = normalize(patch[field]);
+        if (task[field] !== next) {
+          task[field] = next;
+          otherChanged = true;
+        }
+      }
+      if (Object.hasOwn(patch, "acceptanceCriteria") && typeof patch.acceptanceCriteria === "string") {
+        const criteria = clipText(patch.acceptanceCriteria.trim(), ACCEPTANCE_TEXT_LIMIT);
+        if (setTaskAcceptanceCriteria(task, criteria)) otherChanged = true;
+      }
+      for (const field of FIELD_NAMES) {
+        // hasOwn: a patch with "__proto__"/"constructor" keys must not be read
+        // through the prototype chain.
+        if (!Object.hasOwn(patch, field)) continue;
+        const value = patch[field];
+        if (field === "status") {
+          const next = nextStatus;
+          if (next !== task.status) {
+            if (next === "done") assertTaskCompletable(task);
+            const from = task.status;
+            task.status = next;
+            task.completionBasis = next === "done" ? "user" : null;
+            delete task.needsAcceptanceReview;
+            task.attention = null;
+            dismissReview(task);
+            pushHistory(task, { kind: "status", from, to: next, by: "user", note: t("用户编辑") });
+          }
+          continue;
+        }
+        if (field === "priority") {
+          const next = normalizedPriority(value, task.priority);
+          if (next !== task.priority) {
+            task.priority = next;
+            otherChanged = true;
+          }
+          continue;
+        }
+        if (field === "progress") {
+          const n = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : NaN);
+          const next = value === null ? null : Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : task.progress;
+          if (next !== task.progress) {
+            pushHistory(task, { kind: "progress", from: task.progress, to: next, by: "user", note: t("用户编辑") });
+            task.progress = next;
+          }
+          continue;
+        }
+        if (field === "title") {
+          if (typeof value === "string") {
+            const next = clipText(value.trim(), TITLE_TEXT_LIMIT);
+            if (next && next !== task.title) {
+              task.title = next;
+              otherChanged = true;
+            }
+          }
+          continue;
+        }
+        if (field === "goal") {
+          const goalText = typeof value === "string" ? value : value?.text;
+          if (typeof goalText === "string") {
+            const next = { ...(task.goal || {}), text: clipText(goalText.trim(), GOAL_TEXT_LIMIT), source: "task" };
+            next.status = next.text ? (value?.status === "done" || task.status === "done" ? "done" : "active") : "none";
+            if (JSON.stringify(next) !== JSON.stringify(task.goal)) {
+              task.goal = next;
+              otherChanged = true;
+            }
+          }
+          continue;
+        }
+        if (field === "tags") {
+          if (isStringArray(value)) {
+            const next = value.slice(0, TAG_LIMIT).map((tag) => clipText(tag, TAG_TEXT_LIMIT));
+            if (JSON.stringify(next) !== JSON.stringify(task.tags || [])) {
+              task.tags = next;
+              otherChanged = true;
+            }
+          }
+          continue;
+        }
+        if (field === "nextSteps") {
+          if (Array.isArray(value)) {
+            // Accept plain strings (normal UI payload) and {text} records; other
+            // shapes are dropped instead of being persisted unvalidated.
+            const next = value
+              .slice(0, NEXTSTEP_LIMIT)
+              .map((step) => clipText(typeof step === "string" ? step : step?.text, NEXTSTEP_TEXT_LIMIT))
+              .filter(Boolean);
+            if (JSON.stringify(next) !== JSON.stringify(task.nextSteps || [])) {
+              task.nextSteps = next;
+              otherChanged = true;
+            }
+          }
+          continue;
+        }
+        if (field === "issues" || field === "milestones") {
+          if (Array.isArray(value)) {
+            const limit = field === "issues" ? ISSUE_LIMIT : MILESTONE_LIMIT;
+            const beforeField = JSON.stringify(task[field] || []);
+            task[field] = value.slice(0, limit * 4);
+            truncateTask(task);
+            if (JSON.stringify(task[field] || []) !== beforeField) otherChanged = true;
+          }
+          continue;
+        }
+      }
+      if (isStringArray(payload.lockFields) && payload.lockFields.length > 0) {
+        const locks = new Set([...(task.lockedFields || []), ...payload.lockFields.filter((field) => LOCKABLE_FIELDS.includes(field))]);
+        task.lockedFields = [...locks];
+        otherChanged = true;
+      }
+      syncGoalStatus(task);
+      truncateTask(task);
+      if (editableSnapshot(task) === beforeEdit) return task;
+      if (otherChanged) pushHistory(task, { kind: "edit", by: "user", note: t("用户编辑任务") });
+      // Only a real user change detaches an auto card from duplicate merging; a
+      // no-op or invalid patch must not wash away its auto identity.
+      if (task.origin === "auto") task.origin = "auto+edited";
+      touchTask(task);
+      return task;
+    },
+
+    "task.accept"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      if (task.archived) throw conflict(t("请先恢复归档任务再确认验收"));
+      if (task.status === "done" && task.completionBasis === "user" && task.needsAcceptanceReview !== true) {
+        // A later turn on an accepted task pins a fresh review; accepting it
+        // clears the notice without changing the already-locked completion.
+        if (task.review) {
+          dismissReview(task);
+          touchTask(task);
+        }
+        return task;
+      }
+      assertTaskCompletable(task);
+      const from = task.status;
+      task.status = "done";
+      task.attention = null;
+      dismissReview(task);
+      task.completionBasis = "user";
+      delete task.needsAcceptanceReview;
+      task.lockedFields = [...new Set([...(task.lockedFields || []), "status"])];
+      if (task.origin === "auto") task.origin = "auto+edited";
+      if (!(task.lockedFields || []).includes("progress")) task.progress = progressFromSubtasks(task.subtasks) ?? 100;
+      syncGoalStatus(task);
+      pushHistory(task, { kind: "status", action: "accept", from, to: "done", by: "user", note: t("确认验收") });
+      touchTask(task);
+      return task;
+    },
+
+    "task.acknowledgeReview"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      if (!task.review) return task;
+      if (task.review.sessionId !== payload.sessionId || task.review.seq !== payload.seq || task.review.at !== payload.at) {
+        throw conflict(t("本轮结果已更新，请重新查看"));
+      }
+      dismissReview(task);
+      touchTask(task);
+      return task;
+    },
+
+    "task.move"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      assertStatusEditable(task);
+      const nextStatus = normalizedStatus(payload.status, task.status);
+      if (nextStatus === "done" && nextStatus !== task.status) assertTaskCompletable(task);
+      const index = typeof payload.index === "string" && payload.index.trim() ? Number(payload.index) : payload.index;
+      if (index != null && !Number.isSafeInteger(index)) throw badRequest(t("任务位置必须是整数"));
+      const position = state.tasks.indexOf(task);
+      if (position >= 0) state.tasks.splice(position, 1);
+      if (nextStatus !== task.status) {
+        pushHistory(task, { kind: "status", from: task.status, to: nextStatus, by: "user", note: t("拖拽换列") });
+        task.status = nextStatus;
+        task.completionBasis = nextStatus === "done" ? "user" : null;
+        delete task.needsAcceptanceReview;
+        task.attention = null;
+        dismissReview(task);
+        task.lockedFields = [...new Set([...(task.lockedFields || []), "status"])];
+        syncGoalStatus(task);
+        // Same rule as task.update: only a real column change marks the card as
+        // user-edited (reordering inside a column does not).
+        if (task.origin === "auto") task.origin = "auto+edited";
+      }
+      const group = state.tasks
+        .map((candidate, candidateIndex) => ({ candidate, candidateIndex }))
+        .filter((entry) => entry.candidate.status === nextStatus);
+      let insertAt;
+      if (index != null && index >= 0 && index < group.length) insertAt = group[index].candidateIndex;
+      else insertAt = group.length > 0 ? group[group.length - 1].candidateIndex + 1 : state.tasks.length;
+      state.tasks.splice(insertAt, 0, task);
+      touchTask(task);
+      return task;
+    },
+
+    "task.archive"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const archived = payload.archived !== false;
+      if (task.archived !== archived) {
+        pushHistory(task, {
+          kind: "archive",
+          from: task.archived,
+          to: archived,
+          by: "user",
+          note: archived ? t("用户归档") : t("用户恢复"),
+        });
+        task.archived = archived;
+        // Explicitly unarchiving a maintenance-sourced card records the owner's
+        // decision so the next scan does not automatically archive it again.
+        if (!archived && (
+          (task.sessions || []).some((entry) => isMachineDelegatedSession(cache.sessions[entry.id]?.meta)) ||
+          (task.history || []).some((entry) => entry?.kind === "archive" && entry.by === "ai" && entry.to === true)
+        )) {
+          task.maintenanceRetained = true;
+        }
+        touchTask(task);
+      }
+      return task;
+    },
+
+    "task.delete"(payload, batchId) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const sessionIds = (task.sessions || []).map((session) => session.id);
+      const splitSiblings = splitSiblingsAtDeletion(task);
+      retirePendingBatchPeer(state.recovery, task.id);
+      state.tasks = state.tasks.filter((candidate) => candidate.id !== task.id);
+      // Clean up reverse relation references so surviving tasks are never permanently
+      // stuck waiting on a deleted dependency, while preserving them for restore.
+      const removedRelations = [];
+      for (const other of state.tasks) {
+        if (!Array.isArray(other.relations) || !other.relations.length) continue;
+        const removed = other.relations.filter((link) => link.taskId === task.id);
+        if (!removed.length) continue;
+        other.relations = other.relations.filter((link) => link.taskId !== task.id);
+        removedRelations.push({ taskId: other.id, links: removed });
+        touchTask(other);
+      }
+      const suppressed = task.origin === "manual" ? [] : sessionIds.filter((id) => !exclusions.entries(state.suppressedSessions).has(id) && !findTaskBySession(id));
+      state.recovery.push({
+        task,
+        kind: "delete",
+        at: new Date().toISOString(),
+        suppressed,
+        ...(batchId ? { batchId } : {}),
+        ...(splitSiblings.length ? { splitSiblings } : {}),
+        ...(removedRelations.length ? { removedRelations } : {}),
+      });
+      state.deletedLog.push({
+        id: task.id,
+        title: task.title,
+        origin: task.origin,
+        deletedAt: new Date().toISOString(),
+        sessionIds,
+      });
+      exclusions.remember(state.suppressedSessions, suppressed);
+      return { id: task.id, deleted: true };
+    },
+
+    "task.restore"(payload) {
+      const entry = state.recovery.findLast((item) => item.task.id === payload.id);
+      if (!entry) throw notFound(t("恢复记录不存在"));
+      if (state.tasks.some((task) => task.id === payload.id)) throw conflict(t("任务已存在"));
+      if (entry.kind === "merge") {
+        const index = state.tasks.findIndex((task) => task.id === entry.beforeTarget?.id);
+        if (index < 0 || !entry.targetUpdatedAt || state.tasks[index].updatedAt !== entry.targetUpdatedAt) {
+          throw conflict(t("合并后的任务已变化，无法安全撤销"));
+        }
+        touchRecoveredTask(entry.beforeTarget, state.recovery, Date.parse(state.tasks[index].updatedAt) || 0);
+        state.tasks[index] = entry.beforeTarget;
+      }
+      if (entry.automatic === "maintenance-session" ||
+          (entry.task.sessions || []).some((session) => isMachineDelegatedSession(cache.sessions[session.id]?.meta))) {
+        entry.task.maintenanceRetained = true;
+      }
+      // A deleted card's sources (DSH sessions or external refs) may have been claimed since deletion.
+      const otherTasks = state.tasks.filter((task) => entry.kind !== "merge" || task.id !== entry.beforeTarget?.id);
+      const claimed = new Set(otherTasks.flatMap((task) => (task.externalRefs || []).map(sourceKey)));
+      if (entry.task.externalRefs?.some((ref) => claimed.has(sourceKey(ref)))) throw conflict(t("该会话已关联其他任务"));
+      if (entry.kind !== "merge") {
+        const restoringDsh = new Set([entry.task.primarySessionId, ...(entry.task.sessions || []).map((s) => s.id)].filter(Boolean));
+        for (const other of otherTasks) {
+          const originalSharedSid = recordedSibling(entry, other) ? other.primarySessionId : null;
+          if ([other.primarySessionId, ...(other.sessions || []).map((s) => s.id)]
+            .some((sid) => sid !== originalSharedSid && restoringDsh.has(sid))) {
+            throw conflict(t("该会话已关联其他任务"));
+          }
+        }
+      }
+      touchRecoveredTask(entry.task, state.recovery, Date.parse(state.savedAt) || 0);
+      state.tasks.push(entry.task);
+      const { skipped, deferred } = recoverTaskRelations(state.tasks, entry, state.recovery, touchTask);
+      state.recovery = state.recovery.filter((item) => item !== entry);
+      const suppressed = new Set(Array.isArray(entry.suppressed) ? entry.suppressed : []);
+      // If several siblings were deleted, only the last delete suppressed the
+      // shared session. Whichever sibling is restored first revives that source.
+      for (const peer of state.recovery) {
+        if (recordedSibling(peer, entry.task) && peer.suppressed?.includes(entry.task.primarySessionId)) {
+          suppressed.add(entry.task.primarySessionId);
+        }
+      }
+      state.suppressedSessions = state.suppressedSessions.filter((id) => !suppressed.has(id));
+      return skipped || deferred ? { ...entry.task, ...(skipped ? { skippedRelations: skipped } : {}),
+        ...(deferred ? { deferredRelations: deferred } : {}) } : entry.task;
+    },
+
+    "task.merge"(payload) {
+      const target = requireTask(payload);
+      const source = requireTask({ id: payload.sourceId });
+      checkRevision(target, payload.expectedUpdatedAt);
+      checkRevision(source, payload.expectedSourceUpdatedAt);
+      if (target === source) throw badRequest(t("请选择两张不同的任务"));
+      if (source.relations?.length || state.tasks.some((task) => task.relations?.some((link) => link.taskId === source.id))) {
+        throw badRequest(t("来源任务仍有关联，请先调整其关系"));
+      }
+      return mergeTaskInto(target, source, { state, touchTask });
+    },
+
+    "task.relate"(payload) {
+      const task = requireTask(payload);
+      const relations = editRelation(state.tasks, task, payload);
+      const superseded = detachedLinksForEdit(state.recovery, task.id, payload, relations !== task.relations);
+      if (relations === task.relations && !superseded.length) return task;
+      checkRevision(task, payload.expectedUpdatedAt);
+      for (const link of superseded) link.superseded = true;
+      task.relations = relations;
+      markUserEdited(task);
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: payload.remove ? t("移除任务关系") : t("更新任务关系") });
+      return task;
+    },
+
+    "task.pin"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      task.pinned = payload.pinned === true;
+      markUserEdited(task);
+      touchTask(task);
+      return task;
+    },
+
+    "task.batch"(payload) {
+      if (!isStringArray(payload.ids) || payload.ids.length === 0 || payload.ids.length > TASK_BATCH_LIMIT) throw badRequest(t("请选择 1–200 项任务"));
+      const targets = [...new Set(payload.ids)].map((id) => requireTask({ id }));
+      const remove = payload.delete === true;
+      const hasProject = Object.hasOwn(payload, "projectId");
+      const projectId = hasProject ? projectAssignment(payload.projectId) : null;
+      const hasStatus = Object.hasOwn(payload, "status");
+      const hasPriority = Object.hasOwn(payload, "priority") && payload.priority !== undefined && payload.priority !== null;
+      const accept = payload.accept === true;
+      if (hasStatus && !STATUSES.includes(payload.status)) throw badRequest(t("无效任务状态"));
+      if (hasPriority && !PRIORITIES.includes(payload.priority)) throw badRequest(t("请选择批量操作"));
+      if (accept && hasStatus) throw badRequest(t("批量确认完成不能与批量状态同时使用"));
+      if (remove && (typeof payload.archived === "boolean" || hasPriority || hasProject || hasStatus || accept)) {
+        throw badRequest(t("批量删除不能与其他批量修改同时使用"));
+      }
+      if (!remove && typeof payload.archived !== "boolean" && !hasPriority && !hasProject && !hasStatus && !accept) throw badRequest(t("请选择批量操作"));
+      if (payload.revisions !== undefined) {
+        if (!payload.revisions || typeof payload.revisions !== "object" || Array.isArray(payload.revisions)) {
+          throw badRequest(t("请选择批量操作"));
+        }
+        for (const task of targets) {
+          if (Object.hasOwn(payload.revisions, task.id)) checkRevision(task, payload.revisions[task.id]);
+        }
+      }
+      if (remove) {
+        const selected = new Set(targets.map((task) => task.id));
+        if (targets.some((task) => !canRecoverTask(task)) ||
+            state.tasks.filter((task) => selected.has(task.id)).length !== targets.length) {
+          throw conflict(t("所选任务存在无效或重复记录，无法安全删除"));
+        }
+        const batchId = randomUUID();
+        for (const task of targets) ops["task.delete"]({ id: task.id }, batchId);
+        return { count: targets.length };
+      }
+      // Explicit restore+move is supported below. Otherwise reject the entire
+      // selection before editing even the first live card.
+      if (hasStatus && payload.archived !== false) {
+        for (const task of targets) if (payload.status !== task.status) assertStatusEditable(task);
+      }
+      if (accept && payload.archived !== false && targets.some((task) => task.archived)) {
+        throw conflict(t("请先恢复归档任务再确认验收"));
+      }
+      for (const task of targets) {
+        if (payload.archived === false) ops["task.archive"]({ id: task.id, archived: false });
+        if (accept) ops["task.accept"]({ id: task.id });
+        const patch = {};
+        const lockFields = [];
+        // An archived card can only reach this branch with an unchanged status.
+        // Ignore that form field: a batch must not lock its historical status.
+        if (!accept && hasStatus && !task.archived) {
+          patch.status = payload.status;
+          lockFields.push("status");
+        }
+        if (hasPriority) {
+          patch.priority = payload.priority;
+          lockFields.push("priority");
+        }
+        if (hasProject && task.projectId !== projectId) patch.projectId = projectId;
+        if (Object.keys(patch).length) ops["task.update"]({ id: task.id, patch, ...(lockFields.length ? { lockFields } : {}) });
+        if (payload.archived === true) ops["task.archive"]({ id: task.id, archived: true });
+      }
+      return { count: targets.length };
+    },
+
+    "task.issue"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const text = clipText(typeof payload.text === "string" ? payload.text.trim() : "", ISSUE_TEXT_LIMIT);
+      const key = issueKey({ text });
+      if (!key) throw badRequest(t("请输入问题内容"));
+      if (payload.resolve === true) {
+        if (!task.issues.some((issue) => issueKey(issue) === key)) throw notFound(t("问题已变化"));
+        task.resolvedIssues = [...new Set([...(task.resolvedIssues || []), key])].slice(-50);
+        task.issues = task.issues.filter((issue) => issueKey(issue) !== key);
+      } else {
+        if (task.issues.some((issue) => issueKey(issue) === key)) throw badRequest(t("问题已存在"));
+        if (task.issues.length >= ISSUE_LIMIT) throw badRequest(t("待处理问题已达上限"));
+        task.resolvedIssues = (task.resolvedIssues || []).filter((item) => item !== key);
+        task.issues.push({ text, severity: "medium", source: "manual", sessionId: null, seq: null });
+      }
+      markUserEdited(task);
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: payload.resolve ? t("解决问题：{0}", [text]) : t("新增问题：{0}", [text]) });
+      return task;
+    },
+
+    "task.linkSession"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const id = typeof payload.sessionId === "string" ? payload.sessionId : "";
+      if (!validSessionId(id)) throw badRequest(t("无效会话"));
+      const current = task.sessions.find((item) => item.id === id);
+      if (payload.remove === true) {
+        if (!current) return task;
+        task.sessions = task.sessions.filter((item) => item.id !== id);
+        if (task.review?.sessionId === id) dismissReview(task);
+      } else {
+        refreshSessionIndex();
+        const meta = sessionsById.get(id);
+        if (!meta) throw notFound(t("会话不可用，请先打开或刷新 DSH 会话"));
+        const other = findTaskBySession(id);
+        if (other && other !== task) throw conflict(t("会话已关联其他任务，可先合并任务"));
+        if (!current && task.sessions.length >= MAX_SESSIONS_PER_TASK) throw badRequest(t("关联会话已达上限"));
+        if (!current) {
+          task.sessions.push({ ...sessionEntryFromMeta(meta), linkedByUser: true, continuedAt: payload.continuation ? new Date().toISOString() : null });
+        } else if (payload.continuation) {
+          current.linkedByUser = true;
+          current.continuedAt ||= new Date().toISOString();
+        }
+        state.suppressedSessions = state.suppressedSessions.filter((sid) => sid !== id);
+      }
+      if (payload.remove !== true && (payload.primary || payload.continuation)) task.primarySessionId = id;
+      if (!task.sessions.some((item) => item.id === task.primarySessionId)) task.primarySessionId = task.sessions[0]?.id || null;
+      task.sessionContext = sessionContextFromMeta(metaForSessionId(task.primarySessionId));
+      if (!task.workspaceId && task.primarySessionId) {
+        const meta = metaForSessionId(task.primarySessionId);
+        task.workspaceId = meta?.workspaceId || null;
+        task.workspaceTitle = meta?.workspaceTitle || null;
+        task.workspacePath = meta?.workspacePath || null;
+      }
+      markUserEdited(task);
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: payload.remove ? t("解除会话关联") : payload.continuation ? t("关联续做会话") : t("关联来源会话") });
+      return task;
+    },
+
+    "storage.retry"() {
+      return { saved: true };
+    },
+
+    "backup.points"() {
+      return store.listRestorePoints();
+    },
+
+    "backup.preview"(payload) {
+      const { restored, hash } = decodeBackup(payload);
+      return {
+        current: state.tasks.length, incoming: restored.tasks.length,
+        currentProjects: state.projects.length, incomingProjects: restored.projects.length,
+        currentIdeas: state.ideas.length, incomingIdeas: restored.ideas.length,
+        expectedSavedAt: state.savedAt, backupHash: hash,
+      };
+    },
+
+    "backup.restore"(payload) {
+      if (scanPromise || aiBusy) throw conflict(t("请等待扫描或研判结束后再恢复"));
+      if (typeof payload.expectedSavedAt !== "string" || payload.expectedSavedAt !== state.savedAt) {
+        throw Object.assign(new Error(t("看板已变化，请重新预览备份")), { code: "revision-conflict" });
+      }
+      const { restored, hash, hasIdeas } = decodeBackup(payload);
+      if (payload.backupHash !== hash) {
+        throw Object.assign(new Error(t("备份内容已变化，请重新预览")), { code: "revision-conflict" });
+      }
+      if (!state.settings.aiEnabled || ["aiProvider", "aiModel"].some((field) => restored.settings[field] !== state.settings[field])) {
+        restored.settings.aiEnabled = false;
+      }
+      try {
+        store.saveRestorePoint(state, "restore");
+      } catch {
+        throw Object.assign(new Error(t("无法保存当前看板的恢复点")), { code: "storage-unavailable" });
+      }
+      const currentTasks = new Map(state.tasks.map((task) => [task.id, task.updatedAt]));
+      const currentProjects = new Map(state.projects.map((project) => [project.id, project.updatedAt]));
+      const floor = Date.parse(state.savedAt) || 0;
+      for (const task of restored.tasks) {
+        touchRecoveredTask(task, restored.recovery, Math.max(floor, Date.parse(currentTasks.get(task.id)) || 0));
+      }
+      for (const project of restored.projects) {
+        touchTask(project, Math.max(floor, Date.parse(currentProjects.get(project.id)) || 0));
+      }
+      if (hasIdeas) {
+        const currentIdeas = new Map(state.ideas.map((idea) => [idea.id, idea.updatedAt]));
+        for (const idea of restored.ideas) touchTask(idea, Math.max(floor, Date.parse(currentIdeas.get(idea.id)) || 0));
+      }
+      const currentUsage = rolloverUsage(state.usage);
+      for (const field of ["budgetUsed", "calls", "attempts", "tokens"]) {
+        restored.usage[field] = Math.max(restored.usage[field], currentUsage[field]);
+      }
+      for (const connection of restored.localSources) {
+        const current = state.localSources.find((c) => sameConnection(c, connection));
+        if (!current?.autoRefresh) delete connection.autoRefresh;
+        if (current?.paused) connection.paused = true;
+      }
+      if (!payload.restorePointId) retainLocalReviewWatermarks(restored);
+      restored.savedAt = state.savedAt;
+      state = restored;
+      return { count: state.tasks.length };
+    },
+
+    "task.relink"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      if (!isStringArray(payload.sessionIds)) throw badRequest("sessionIds-required");
+      // Ids are opaque lookup keys persisted into state.json: reject path-ish or
+      // absurdly long values instead of storing attacker-shaped strings.
+      const sessionIds = [...new Set(
+        payload.sessionIds
+          .map((id) => id.trim())
+          .filter((id) => validSessionId(id)),
+      )];
+      if (sessionIds.length === 0) throw badRequest("sessionIds-invalid");
+      for (const sessionId of sessionIds.slice(0, MAX_SESSIONS_PER_TASK)) {
+        const other = findTaskBySession(sessionId);
+        if (other && other !== task) throw conflict(t("会话已关联其他任务，可先合并任务"));
+      }
+      refreshSessionIndex();
+      const sessions = [];
+      for (const sessionId of sessionIds.slice(0, MAX_SESSIONS_PER_TASK)) {
+        const meta = metaForSessionId(sessionId);
+        sessions.push({ ...(meta ? sessionEntryFromMeta(meta, 0) : { id: sessionId, title: sessionId, seqEnd: 0, evidenceCount: 0 }), linkedByUser: true });
+      }
+      task.sessions = sessions;
+      task.primarySessionId = sessions[0]?.id || null;
+      if (task.review?.sessionId && !sessions.some((s) => s.id === task.review.sessionId)) dismissReview(task);
+      task.sessionContext = sessionContextFromMeta(metaForSessionId(task.primarySessionId));
+      const firstMeta = sessions[0] ? metaForSessionId(sessions[0].id) : null;
+      if (firstMeta) {
+        task.workspaceId = firstMeta.workspaceId || task.workspaceId;
+        task.workspaceTitle = firstMeta.workspaceTitle || task.workspaceTitle;
+        task.workspacePath = firstMeta.workspacePath || task.workspacePath;
+      }
+      state.suppressedSessions = state.suppressedSessions.filter((id) => !sessionIds.includes(id));
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: t("重新关联 {0} 个来源会话", [sessions.length]) });
+      markUserEdited(task);
+      return task;
+    },
+
+    "task.unlock"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const fields = isStringArray(payload.fields) && payload.fields.length > 0 ? payload.fields : null;
+      task.lockedFields = fields ? task.lockedFields.filter((field) => !fields.includes(field)) : [];
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: fields ? t("解锁字段：{0}", [fields.join("、")]) : t("解锁全部字段") });
+      return task;
+    },
+
+    async "task.analyze"(payload, clientSignal) {
+      const target = manualSessionTarget(payload, true);
+      // Keep the existing exclusion contract, but reserve no tokens or board
+      // transaction during discovery/decode; settings or disconnect can cancel both.
+      const aiSignal = acquireAiTask();
+      const signal = AbortSignal.any([aiSignal, clientSignal]);
+      try {
+        const indexed = await target.locate(signal);
+        const prepared = await target.read({ kind: "taskRules", withDigest: state.settings.aiEnabled,
+          maxTasks: state.settings.maxTasksPerSession || 3 }, signal);
+        const { meta } = finishCacheMeta(prepared.parsedMeta, indexed, indexed.turnOutline, prepared.casual);
+        const { context, rules, digest } = prepared;
+        const route = resolveAiRoute();
+        const dailyRemaining = dailyAiRemaining();
+        const budgetExhausted = state.settings.aiEnabled && dailyRemaining <= 0;
+        const aiEnabled = state.settings.aiEnabled && route.ok && dailyRemaining > 0;
+        // One click = at most one budget unit.
+        analyzer.resetBudget(aiEnabled ? 1 : 0);
+        let aiCalls = 0;
+        let tokens = 0;
+        let engine = "rules";
+        let model = "";
+        let provider = null;
+        let budgetHit = false;
+        let budgetStorageUnavailable = false;
+        let acceptedDigestBytes = null;
+        let modelFailed = false;
+        let analyses = rules.tasks;
+        let jobEngine = "rules";
+        let jobModel = "";
+        let jobProvider = null;
+        let ignored = false;
+        if (aiEnabled) {
+          const result = await analyzer.analyze({
+            provider: route.provider,
+            model: route.model,
+            digest,
+            existingTasks: promptCandidateTasks(meta),
+            signal,
+          });
+          persistExplicitAiUsage(result);
+          tokens = readAnalyzerBudget().tokens;
+          if (stopped) throw Object.assign(new Error(t("服务已停止")), { code: "stopped" });
+          signal.throwIfAborted();
+          target.check();
+          // Catch file rewrites even on ignore or fallback. The worker checks
+          // the same signature before and after validating model quotations.
+          const checked = await target.read(result.ok && !result.ignore ? { kind: "taskCitations",
+            tasks: result.tasks.slice(0, Math.max(1, state.settings.maxTasksPerSession || 3)),
+            model: result.model || route.model, expectedSig: prepared.sigKey }
+            : { kind: "taskVersion", expectedSig: prepared.sigKey }, signal);
+          if (result.ok) {
+            // A successful analysis consumes one budget unit even when the model
+            // says "no card needed" (ignore) — the tokens were still spent.
+            aiCalls += 1;
+            ignored = result.ignore;
+            const normalized = (checked.analyses || [])
+              .map((analysis) => ({
+                ...analysis,
+                evidence: mergeTaskEvidence(analysis.evidence, rules.tasks?.[0]?.evidence || []),
+                keyFacts: mergeKeyFacts(analysis.keyFacts, rules.tasks?.[0]?.keyFacts || []),
+              }));
+            if (normalized.length > 0 && !result.ignore) {
+              analyses = normalized;
+              jobEngine = "llm";
+              jobModel = result.model || route.model;
+              jobProvider = result.provider || route.provider;
+              engine = "llm";
+              model = jobModel;
+              provider = jobProvider;
+            }
+            acceptedDigestBytes = Buffer.byteLength(digest, "utf8");
+          } else if (result.code === "budget-storage") {
+            budgetStorageUnavailable = true;
+          } else if (result.code === "budget") {
+            budgetHit = true;
+            logWarn("[super-kanban] task.analyze budget exhausted; rules fallback");
+          } else if (result.code !== "aborted") {
+            modelFailed = true;
+            logWarn("[super-kanban] task.analyze LLM degraded to rules");
+          }
+        }
+        // Explicit analyze updates exactly this task (scan owns auto splitting).
+        const primary = analyses[0];
+        const verdict = commitState(() => {
+          const current = target.check();
+          if (ignored) {
+            const message = t("AI 判断该会话无需建卡（已消耗 {0} 次）", [aiCalls]);
+            return { task: current, engine, ignored, aiCalls, tokens, sessions: 1, message, model, provider };
+          }
+          if (primary) {
+            updateTaskFromAnalysis(current, primary, meta, {
+              engine: jobEngine,
+              explicit: true,
+              model: jobModel,
+              provider: jobProvider,
+              rules,
+              context,
+            });
+          }
+          current.origin = current.origin === "auto" ? "auto+edited" : current.origin;
+          touchTask(current);
+          truncateTask(current);
+          let message;
+          if (engine === "llm") message = t("AI 研判完成");
+          else if (budgetStorageUnavailable) message = t("无法保存或读取 AI 额度记录，已使用本地规则重判。请检查本地存储后重试。");
+          else if (budgetHit || budgetExhausted) message = t("今日 AI 预算已用完，已用规则引擎重判");
+          else if (state.settings.aiEnabled && !route.ok) message = t("{0}，已用规则引擎重判", [route.message]);
+          else message = t("AI 不可用或未启用，已用规则引擎重判");
+          return { task: current, engine, aiCalls, tokens, sessions: 1, message, model, provider };
+        });
+        if (modelFailed) markAiError(meta, route);
+        if (acceptedDigestBytes !== null) {
+          applyAiMeta(meta, { digestBytes: acceptedDigestBytes, ignored });
+          persistCache();
+        }
+        return verdict;
+      } catch (error) {
+        if (stopped) throw Object.assign(new Error(t("服务已停止")), { code: "stopped" });
+        if (aiSignal.aborted) throw conflict(t("研判设置已更新，请重试"));
+        throw error;
+      } finally {
+        // Every return/throw path must free the shared AI mutex.
+        releaseAiTask();
+      }
+    },
+
+    /* ----------------------- v2 linkage ops ------------------------ */
+
+    "task.continuePrompt"(payload) {
+      const task = textProjection.task(requireTask(payload));
+      return buildContinuePrompt(task, payload, {
+        metaForSessionId,
+        sessionContextFromMeta,
+        allTasks: state.tasks,
+      });
+    },
+
+    async "task.importTodos"(payload, signal) {
+      const target = manualSessionTarget(payload, false);
+      await target.locate(signal);
+      const { todos, context } = await target.read({ kind: "taskTodos" }, signal);
+      return commitState(() => {
+        const task = target.check();
+        const merged = mergeSubtasks(todos, task.subtasks || []);
+        if (JSON.stringify(merged) === JSON.stringify(task.subtasks || [])) return task;
+        task.subtasks = merged;
+        markUserEdited(task);
+        syncProgressFromSubtasks(task);
+        task.sessionContext = context;
+        touchTask(task);
+        pushHistory(task, { kind: "edit", by: "user", note: t("从会话导入待办 {0} 项", [todos.length]) });
+        truncateTask(task);
+        return task;
+      }, "task", { singleTaskId: payload.id });
+    },
+
+    "task.toggleSubtask"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const subtaskId = typeof payload.subtaskId === "string" ? payload.subtaskId : "";
+      const subtask = (task.subtasks || []).find((item) => item.id === subtaskId);
+      if (!subtask) throw notFound("subtask-not-found");
+      const done = typeof payload.done === "boolean" ? payload.done : !subtask.done;
+      if (subtask.done === done) return task;
+      if (!isUserSubtask(subtask)) {
+        if (task.subtasks.filter(isUserSubtask).length >= MANUAL_SUBTASK_LIMIT) {
+          throw badRequest(t("手动子任务已达 {0} 项上限", [MANUAL_SUBTASK_LIMIT]));
+        }
+        subtask.doneByUser = true; // Keep the original source, id and citation.
+      }
+      subtask.done = done;
+      markUserEdited(task);
+      reopenIfSubtasksUnfinished(task);
+      syncProgressFromSubtasks(task);
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: t("{0}子任务：{1}", [subtask.done ? t("完成") : t("取消完成"), clipText(subtask.text, 30)]) });
+      truncateTask(task);
+      return task;
+    },
+
+    "task.addSubtask"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const text = typeof payload.text === "string" ? payload.text.trim() : "";
+      if (!text) throw badRequest("text-required");
+      const clipped = clipText(text, SUBTASK_TEXT_LIMIT);
+      const items = task.subtasks || [];
+      if (items.some((item) => item.text === clipped && isUserSubtask(item))) {
+        throw badRequest(t("已有同名手动子任务"));
+      }
+      if (items.filter(isUserSubtask).length >= MANUAL_SUBTASK_LIMIT) {
+        throw badRequest(t("手动子任务已达 {0} 项上限", [MANUAL_SUBTASK_LIMIT]));
+      }
+      task.subtasks = mergeSubtasks(
+        task.subtasks || [],
+        [
+          {
+            id: shortId("s", `manual:${task.id}:${Date.now()}:${text}`),
+            text: clipped,
+            done: false,
+            source: "manual",
+            seq: null,
+          },
+        ],
+      );
+      markUserEdited(task);
+      reopenIfSubtasksUnfinished(task);
+      syncProgressFromSubtasks(task);
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: t("新增子任务：{0}", [clipText(text, 30)]) });
+      truncateTask(task);
+      return task;
+    },
+
+    "task.removeSubtask"(payload) {
+      const task = requireTask(payload);
+      checkRevision(task, payload.expectedUpdatedAt);
+      const subtaskId = typeof payload.subtaskId === "string" ? payload.subtaskId : "";
+      const before = (task.subtasks || []).length;
+      task.subtasks = (task.subtasks || []).filter((item) => item.id !== subtaskId);
+      if (task.subtasks.length === before) throw notFound("subtask-not-found");
+      markUserEdited(task);
+      reopenIfSubtasksUnfinished(task);
+      syncProgressFromSubtasks(task, { clearWhenEmpty: true });
+      touchTask(task);
+      pushHistory(task, { kind: "edit", by: "user", note: t("删除子任务") });
+      truncateTask(task);
+      return task;
+    },
+
+    async "task.polishPrompt"(payload, clientSignal) {
+      const original = typeof payload.prompt === "string" ? payload.prompt.trim() : "";
+      if (!original) throw badRequest("prompt-required");
+      if (original.length > PROMPT_POLISH_LIMIT) throw badRequest("prompt-too-long");
+      const aiSignal = acquireAiTask();
+      try {
+        const signal = AbortSignal.any([aiSignal, clientSignal]);
+        const route = resolveAiRoute();
+        const dailyRemaining = dailyAiRemaining();
+        if (!state.settings.aiEnabled) {
+          return { prompt: original, polished: false, reason: "ai-disabled", message: t("未开启联网 AI 研判，已保留原文") };
+        }
+        if (!route.ok) {
+          return { prompt: original, polished: false, reason: "no-route", message: route.message || t("DSH 暂未配置可用模型，已保留原文") };
+        }
+        if (dailyRemaining <= 0) {
+          return { prompt: original, polished: false, reason: "daily-budget", message: t("今日 AI 调用额度已用完，已保留原文") };
+        }
+        analyzer.resetBudget(Math.min(perScanAiLimit(), dailyRemaining, 1));
+        const result = await analyzer.polish({ provider: route.provider, model: route.model, prompt: original, signal });
+        // A dispatched unit and observed usage remain spent; a discarded draft
+        // does not publish a successful polish, even if the provider finishes late.
+        persistExplicitAiUsage(clientSignal.aborted ? { ok: false } : result);
+        clientSignal.throwIfAborted();
+        if (aiSignal.aborted && !stopped) {
+          return { prompt: original, polished: false, reason: "settings-changed", message: t("研判设置已更新，请重试") };
+        }
+        if (!result.ok) {
+          const code = String(result.code || "");
+          if (code === "budget-storage") return { prompt: original, polished: false, reason: code,
+            message: t("无法保存或读取 AI 额度记录，已保留原稿。请检查本地存储后重试。") };
+          const message = code === "timeout" ? t("AI 润色超时，已保留原文")
+            : code === "truncated" ? t("润色稿超出长度限制，已保留原稿。可精简草稿后重试。")
+            : /^(?:RATE_LIMIT|OVERLOADED|429)$/i.test(code) ? t("模型触发限流，已保留原文，请稍后再试")
+            : /^(?:AUTH|FORBIDDEN|UNAUTHORIZED|INVALID_API_KEY|401|403)$/i.test(code) ? t("模型凭证无效，请在 DSH 设置 → 模型中检查配置")
+            : t("模型调用未成功，已保留原文");
+          return { prompt: original, polished: false, reason: "model-error", message };
+        }
+        return { prompt: result.prompt || original, polished: Boolean(result.prompt) };
+      } finally {
+        releaseAiTask();
+      }
+    },
+
+    "session.ignore"(payload) {
+      const sessionId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+      if (!validSessionId(sessionId)) throw badRequest("sessionId-required");
+      exclusions.remember(state.ignoredSessions, [sessionId]);
+      state.suppressedSessions = state.suppressedSessions.filter((id) => id !== sessionId);
+      const reviewTask = primaryTaskForSession(sessionId);
+      if (reviewTask?.review?.sessionId === sessionId) {
+        dismissReview(reviewTask);
+        touchTask(reviewTask);
+      }
+      return { sessionId, ignored: true };
+    },
+
+    "session.unignore"(payload) {
+      const sessionId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+      if (!validSessionId(sessionId)) throw badRequest("sessionId-required");
+      state.ignoredSessions = state.ignoredSessions.filter((id) => id !== sessionId);
+      return { sessionId, ignored: false };
+    },
+
+    "settings.model"(payload) {
+      const readPair = (value) => {
+        const pair = normalizeSettingsPatch({ aiProvider: value?.provider, aiModel: value?.model });
+        if (pair.aiProvider === undefined || pair.aiModel === undefined ||
+            Boolean(pair.aiProvider) !== Boolean(pair.aiModel)) {
+          throw badRequest(t("请提供完整的模型提供方和模型，或将两者清空以跟随 DSH 默认"));
+        }
+        return pair;
+      };
+      const patch = readPair(payload);
+      // Optional for older clients. Compare only the explicit route, inside
+      // the write transaction; budget/scan edits are independent.
+      if (Object.hasOwn(payload, "expectedRoute")) {
+        const expected = readPair(payload.expectedRoute);
+        if (expected.aiProvider !== state.settings.aiProvider || expected.aiModel !== state.settings.aiModel) {
+          throw Object.assign(new Error(t("{0}已更新，请核对最新内容后再操作", [t("模型")])), { code: "revision-conflict" });
+        }
+      }
+      const settings = ops["settings.update"]({ patch });
+      return { settings, aiRoute: resolveAiRoute() };
+    },
+
+    "settings.update"(payload) {
+      const patch = payload.patch && typeof payload.patch === "object" ? payload.patch : payload;
+      const normalized = normalizeSettingsPatch(patch);
+      // Old clients (pre-0.5) save the whole settings form without `aiBudgetMode`
+      // (and without the new model-route fields), so a maxAiCallsPerScan value
+      // alone does NOT prove the user touched the budget. Only a patch whose keys
+      // are all budget fields proves that; then infer `fixed` for this update so
+      // the legacy numeric control keeps working. Any other legacy save (e.g.
+      // just autoScan) must leave the current mode untouched.
+      const patchKeys = Object.keys(patch);
+      const legacyBudgetOnly =
+        normalized.maxAiCallsPerScan !== undefined &&
+        patchKeys.every((key) => key === "maxAiCallsPerScan" || key === "dailyAiCallLimit");
+      if (legacyBudgetOnly) normalized.aiBudgetMode = "fixed";
+      if (Array.isArray(payload.workspaceChanges)) {
+        if (payload.workspaceChanges.length > 100 || payload.workspaceChanges.some((item) =>
+          !item || typeof item.id !== "string" || !item.id || item.id.length > 220 || typeof item.excluded !== "boolean"))
+          throw badRequest(t("请选择有效的工作区设置"));
+        const excluded = new Set(normalized.excludeWorkspaces ?? state.settings.excludeWorkspaces);
+        for (const change of payload.workspaceChanges) {
+          if (change.excluded) excluded.add(change.id);
+          else excluded.delete(change.id);
+        }
+        if (excluded.size > 100) throw badRequest(t("最多可排除 100 个工作区"));
+        normalized.excludeWorkspaces = [...excluded];
+      }
+      const previous = state.settings;
+      // normalizeSettingsPatch only returns contract settings keys, so a hostile
+      // patch can never add __proto__/lastScanAt/unknown properties here.
+      const merged = { ...state.settings, ...normalized };
+      const halfRoute = Boolean(merged.aiProvider) !== Boolean(merged.aiModel);
+      if (halfRoute) logWarn("[super-kanban] half-set AI model route normalized to follow-default");
+      state.settings = normalizeAiRoutePair(merged);
+      if (JSON.stringify(previous) !== JSON.stringify(state.settings)) {
+        state.workspaces = state.workspaces.map((workspace) => ({
+          ...workspace,
+          included: !(state.settings.excludeWorkspaces || []).includes(workspace.id),
+        }));
+      }
+      return state.settings;
+    },
+
+    "scan.start"(payload) {
+      const workspace = payload.workspaceId === undefined || payload.workspaceId === null
+        ? null : workspaceFromPayload(payload);
+      if ((payload.workspaceId != null && !workspace) || workspace?.included === false)
+        throw badRequest(t("请选择已纳入扫描的工作区"));
+      const result = startScan(payload.mode === "full" ? "full" : "incremental", { workspace, manual: true });
+      if (!result.ok) throw Object.assign(new Error(result.message || t("扫描进行中")), { code: result.error || "busy" });
+      return result.data;
+    },
+
+    "scan.history"() {
+      return state.scanHistory.map(({ scan }) => scan);
+    },
+
+    "scan.details"(payload) {
+      const entry = state.scanHistory.find(({ scan }) => scan.startedAt === payload.startedAt);
+      if (!entry) throw notFound(t("这次扫描的明细已不在记录中"));
+      return entry;
+    },
+
+    "scan.retry"(payload) {
+      const entry = ops["scan.details"](payload);
+      const targets = new Set(entry.failures.filter((failure) => !payload.id || failure.id === payload.id).map((failure) => failure.id));
+      if (!targets.size) throw badRequest(t("没有可重试的失败会话"));
+      const workspace = entry.scan.workspaceId ? workspaceFromPayload({ workspaceId: entry.scan.workspaceId }) : null;
+      if (entry.scan.workspaceId && (!workspace || workspace.included === false)) throw badRequest(t("请选择已纳入扫描的工作区"));
+      const result = startScan("full", { workspace, manual: true, targets, retryOf: entry.scan.startedAt });
+      if (!result.ok) throw Object.assign(new Error(result.message), { code: result.error });
+      return result.data;
+    },
+
+    "scan.cancel"() {
+      if (!scanPromise) return { cancelling: false };
+      scanCancel = true;
+      state.scan.cancelling = true;
+      try {
+        scanAbort?.abort();
+      } catch {
+        /* ignore */
+      }
+      setScanMessage((t) => t("正在取消扫描…"));
+      broadcastScan(true);
+      return { cancelling: true };
+    },
+
+    "board.resetPreview"() {
+      const tasks = rebuildableTasks();
+      return { expectedSavedAt: state.savedAt, count: tasks.length,
+        titles: tasks.slice(0, 12).map((task) => textProjection.text(task.title)) };
+    },
+
+    "board.reset"(payload) {
+      if (scanPromise || aiBusy) throw conflict(t("请等待扫描或研判结束后再重置"));
+      if (payload.expectedSavedAt !== undefined && (typeof payload.expectedSavedAt !== "string" || payload.expectedSavedAt !== state.savedAt)) {
+        throw Object.assign(new Error(t("看板已变化，请重新预览重置范围")), { code: "revision-conflict" });
+      }
+      let nextDays = state.settings.initialDays;
+      if (payload.days !== undefined && payload.days !== null) {
+        const numeric = typeof payload.days === "boolean" || (typeof payload.days === "string" && !payload.days.trim())
+          ? Number.NaN
+          : Number(payload.days);
+        if (!Number.isFinite(numeric) || numeric < 1 || numeric > 365) {
+          throw badRequest(t("活跃周期必须为 1–365 天"));
+        }
+        nextDays = Math.round(numeric);
+      }
+      try {
+        store.saveRestorePoint(state, "reset");
+      } catch {
+        throw Object.assign(new Error(t("无法保存当前看板的恢复点")), { code: "storage-unavailable" });
+      }
+      const rebuildIds = new Set(rebuildableTasks().map((task) => task.id));
+      const keptTasks = state.tasks.filter((task) => !rebuildIds.has(task.id));
+      const removed = state.tasks.length - keptTasks.length;
+      state.tasks = keptTasks;
+      state.settings = { ...state.settings, initialDays: nextDays, lastScanAt: null };
+      state.scan = emptyScanState();
+      state.activity = computeActivity();
+      return {
+        removed,
+        kept: keptTasks.length,
+        initialDays: nextDays,
+        rescanStarted: false,
+      };
+    },
+  };
+
+  /* ------------------------------ routes --------------------------- */
+
+  function findLiveSessionMeta(sessionId) {
+    if (sessionsById.has(sessionId)) return sessionsById.get(sessionId);
+    if (cache.sessions[sessionId]?.meta) {
+      const cachedMeta = cache.sessions[sessionId].meta;
+      if (!cachedMeta.dir && cachedMeta.file) cachedMeta.dir = path.dirname(cachedMeta.file);
+      return cachedMeta;
+    }
+    try {
+      const discovery = source.discover();
+      for (const discovered of discovery.sessions) {
+        if (discovered.id !== sessionId) continue;
+        const meta = hydrateMeta(discovered);
+        sessionsById.set(sessionId, meta);
+        return meta;
+      }
+    } catch (error) {
+      logWarn(`[super-kanban] session lookup failed: ${String(error?.message || error)}`);
+    }
+    return null;
+  }
+
+  function withSessionRequest(res, work) {
+    return withClientSignal(res, work, sessionReadClients);
+  }
+
+  // Pure model requests also follow the connection, without occupying a
+  // session-reader slot or acquiring per-request model resources before dispatch.
+  async function withClientSignal(res, work, readers = null) {
+    if (readers && readers.size >= MAX_SESSION_READS) {
+      throw Object.assign(new Error("session-read-busy"), { code: "session-read-busy" });
+    }
+    const controller = new AbortController();
+    const close = () => controller.abort();
+    res.once?.("close", close);
+    if (res.destroyed) close();
+    readers?.add(controller);
+    try {
+      controller.signal.throwIfAborted();
+      const value = await work(controller.signal);
+      controller.signal.throwIfAborted();
+      return value;
+    } finally {
+      res.removeListener?.("close", close);
+      readers?.delete(controller);
+    }
+  }
+
+  async function findReadMeta(sessionId, signal) {
+    let meta = metaForSessionId(sessionId);
+    if (!meta) {
+      // A session can appear just after a successful search. A direct lookup
+      // for an unknown ID deliberately bypasses the typeahead freshness window.
+      await requestIndex.ensure(signal, true);
+      meta = metaForSessionId(sessionId);
+    }
+    return typeof meta?.file === "string" && meta.file ? meta : null;
+  }
+
+  // Only pass fields consumed by the parser, not the board's evidence/cache ledger.
+  function parseInput(meta) {
+    const { id, file, dir, sig, sigKey, title, parentSession, delegationDepth,
+      createdAt, cwd, goalText, goalStatus } = meta;
+    return { id, file, dir: dir || path.dirname(file), sig, sigKey, title, parentSession,
+      delegationDepth, createdAt, cwd, goalText, goalStatus };
+  }
+
+  async function buildSessionResponse(sessionId, { after, limit }, signal) {
+    const meta = await findReadMeta(sessionId, signal);
+    if (!meta) return null;
+    let page;
+    try {
+      page = await sessionReads.read({ kind: "page", meta: parseInput(meta), after, limit }, signal);
+    } catch (error) {
+      if (error?.code || signal.aborted) throw error;
+      const msg = String(error?.message || error);
+      if (/ENOENT/.test(msg)) return null;
+      logWarn(`[super-kanban] session read failed (${sessionId}): ${msg}`);
+      throw badRequest("session-parse-failed");
+    }
+    const workspace = meta.workspaceId ? workspaceById(meta.workspaceId) : null;
+    return { ok: true, session: { ...page.session, workspaceId: meta.workspaceId || null,
+      workspaceTitle: meta.workspaceTitle || workspace?.title || null }, events: page.events };
+  }
+
+  function liveToolResponse(sessionId, callId) {
+    const key = `${sessionId}\0${callId}`;
+    const live = recentToolCalls.get(key);
+    if (!live) return null;
+    rememberBounded(recentToolCalls, key, live, RECENT_TOOL_CALLS_LIMIT);
+    const cwd = live.cwd || liveSessionCwd.get(sessionId) || metaForSessionId(sessionId)?.cwd || null;
+    return { ok: true, found: true, toolCall: cwd && cwd !== live.cwd ? { ...live, cwd } : live };
+  }
+
+  async function diskToolResponse(sessionId, callId, signal) {
+    const meta = await findReadMeta(sessionId, signal);
+    let detail = null;
+    if (meta) {
+      try {
+        detail = await sessionReads.read({ kind: "tool", meta: parseInput(meta), callId }, signal);
+      } catch (error) {
+        if (error?.code || signal.aborted) throw error;
+        logWarn(`[super-kanban] tool-call lookup failed: ${String(error?.message || error)}`);
+      }
+    }
+    // A live correlation may have arrived while its on-disk fallback was queued.
+    return liveToolResponse(sessionId, callId) || { ok: true, found: Boolean(detail), toolCall: detail };
+  }
+
+  async function buildSessionList(query, signal) {
+    await requestIndex.ensure(signal);
+    const { rows, total } = await selectSessionPage([...sessionsById.values()], query, signal);
+    const liveness = rows.length ? await sessionReads.read({ kind: "live", rows: rows.map(
+      ({ dir, file, hasOpenTurn, lastActivityAt }) => ({ dir, file, hasOpenTurn, lastActivityAt }),
+    ) }, signal) : [];
+    const ignored = exclusions.entries(state.ignoredSessions);
+    const sessions = rows.map((meta, index) => ({
+      id: meta.id, title: meta.title, workspaceTitle: meta.workspaceTitle, parentId: meta.parentSession,
+      isLive: liveness[index], lastTurnEnd: mapTurnEndKind(meta.lastTurnEnd?.kind), ignored: ignored.has(meta.id),
+    }));
+    return { ok: true, sessions, total };
+  }
+
+  function buildExport() {
+    const sessions = Object.entries(cache.sessions).map(([id, entry]) => ({
+      id,
+      title: entry?.meta?.title || null,
+      workspaceTitle: entry?.meta?.workspaceTitle || null,
+      lastActivityAt: entry?.meta?.lastActivityAt || null,
+      eventCount: entry?.meta?.eventCount || 0,
+      isLive: Boolean(entry?.meta?.isLive),
+      aiAt: entry?.meta?.aiAt || null,
+    }));
+    return {
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      state: {
+        version: state.version,
+        tasks: state.tasks,
+        projects: state.projects,
+        ideas: state.ideas,
+        localSources: state.localSources,
+        settings: state.settings,
+        usage: rolloverUsage(state.usage),
+        ignoredSessions: state.ignoredSessions,
+        suppressedSessions: state.suppressedSessions,
+        deletedLog: state.deletedLog,
+        recovery: state.recovery,
+        workspaces: boardWorkspaces(),
+        activity: state.activity,
+        scan: state.scan,
+        stats: computeStats(),
+      },
+      sessions,
+    };
+  }
+
+  async function handle(req, res, options = {}) {
+    const reported = localeFromRequest(req, options.url);
+    // EventSource reconnects with its original URL, including any locale from an older client.
+    if (reported && options.route !== "/events") reportedLanguage = reported;
+    return runWithLanguage(reported || resolveBoardLanguage(), () => handleLocalized(req, res, options));
+  }
+
+  async function handleLocalized(req, res, { route = "/", url, method = "GET" } = {}) {
+    if (stopped) {
+      json(res, 503, { ok: false, error: "stopped", message: "service stopped" });
+      return;
+    }
+    const fileOp = method === "POST" && (route === "/backup/preview" ? "backup.preview" : route === "/backup/restore" ? "backup.restore" : null);
+    if (fileOp && backupFileInFlight) {
+      req.resume?.();
+      json(res, 409, { ok: false, error: "busy", message: t("正在处理另一个备份文件，请稍后重试。") });
+      return;
+    }
+    if (fileOp) backupFileInFlight = true;
+    try {
+      if (route === "/ping" && method === "GET") {
+        json(res, 200, {
+          ok: true,
+          plugin: "dsh-super-kanban",
+          dshHome,
+          version: 2,
+          time: new Date().toISOString(),
+        });
+        return;
+      }
+      if (route === "/state" && method === "GET") {
+        const snap = textProjection.snapshot();
+        const casual = new Set(state.tasks.filter((task) => task.origin === "auto" && task.sessions?.length &&
+          task.sessions.every(({ id }) => isCasualSession(cache.sessions[id]?.meta))).map((task) => task.id));
+        const summary = url?.searchParams?.get("maintenance") === "summary";
+        boardResponses[summary ? "summary" : "full"](req, res, {
+          tasks: state.tasks,
+          metadata: boardMetadata(snap, summary),
+          casual,
+          projection: snap,
+          language: currentLanguage(),
+          scanning: Boolean(scanPromise),
+        });
+        return;
+      }
+      if (route === "/maintenance/ignored-sessions" && method === "GET") {
+        const params = url?.searchParams;
+        json(res, 200, { ok: true, ...pageSessionExclusions(state.ignoredSessions,
+          id => metaForSessionId(id)?.title, params?.get("q"), params?.get("page")) });
+        return;
+      }
+      if (route === "/sessions" && method === "GET") {
+        const query = (url?.searchParams?.get("q") || "").slice(0, 100).trim().toLowerCase();
+        json(res, 200, await withSessionRequest(res, (signal) => buildSessionList(query, signal)));
+        return;
+      }
+      if (route === "/merge-candidates" && method === "GET") {
+        const task = requireTask({ id: url?.searchParams?.get("id") });
+        const candidates = state.tasks.filter((item) => item.id !== task.id && !item.archived && task.workspaceId && item.workspaceId === task.workspaceId)
+          .map((item) => ({ id: item.id, title: item.title, score: titleMergeScore(task.title, item.title) }))
+          .filter((item) => item.score >= 0.62).sort((left, right) => right.score - left.score).slice(0, 5);
+        json(res, 200, { ok: true, candidates: textProjection.tasks(candidates) });
+        return;
+      }
+      if (route === "/ai/models" && method === "GET") {
+        // Owner admission is enforced by the prefix handler in index.mjs. The
+        // catalog is additive and never part of /state (4s polling stays small).
+        const catalog = await getAiCatalog(url?.searchParams?.get("refresh") === "1");
+        json(res, 200, { ok: true, ...catalog, default: catalog.catalogAvailable ? defaultModelSelection() : null });
+        return;
+      }
+      if (route === "/chat" && method === "POST") {
+        await quickChat.handle(req, res);
+        return;
+      }
+      if ((route === "/command" || route === "/backup" || fileOp) && method === "POST") {
+        if (!/^application\/json(?:\s*;|\s*$)/i.test(req.headers?.["content-type"] || "")) {
+          json(res, 400, { ok: false, error: "invalid-input", message: "Content-Type must be application/json" });
+          return;
+        }
+        const body = fileOp ? {
+          op: fileOp,
+          payload: { ...(await readBackupFile(req)),
+            expectedSavedAt: req.headers?.["x-super-kanban-expected-saved-at"],
+            backupHash: req.headers?.["x-super-kanban-backup-hash"],
+          },
+        } : await readBody(req, route === "/backup" ? { limit: 16 * 1024 * 1024 } : undefined);
+        if (stopped) throw Object.assign(new Error(t("服务已停止")), { code: "stopped" });
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          json(res, 400, { ok: false, error: "invalid-input", message: "command body must be a JSON object" });
+          return;
+        }
+        const op = typeof body.op === "string" ? body.op : "";
+        // hasOwn: ops inherits Object.prototype, so "constructor"/"toString"
+        // must be rejected as unknown ops instead of being called.
+        if (!Object.hasOwn(ops, op) || (route === "/backup" && !["backup.points", "backup.preview", "backup.restore"].includes(op))) {
+          json(res, 400, { ok: false, error: "unknown-op", message: `unknown op: ${op}` });
+          return;
+        }
+        const handler = ops[op];
+        try {
+          const payload = body.payload && typeof body.payload === "object" ? body.payload : {};
+          const direct = ["project.create", "source.activity", "source.matches", "source.suggest", "source.directories", "source.preview", "source.list", "task.continuePrompt", "backup.preview", "backup.points", "board.resetPreview"].includes(op) || op.startsWith("scan.");
+          const modelSettings = (scanModelAbort || explicitAiAbort) && ["settings.model", "settings.update"].includes(op) ? state.settings : null;
+          const reason = op.startsWith("task.") || op === "idea.promote" || ["source.apply", "source.attachFile", "source.removeFile", "source.unlink", "backup.restore", "board.reset"].includes(op)
+            ? "task"
+            : op.startsWith("idea.") ? "idea" : "settings";
+          const skipTaskTruncation = (op.startsWith("idea.") && op !== "idea.promote") ||
+            op.startsWith("settings.") ||
+            ["source.pause", "source.autoRefresh", "source.disconnect", "source.restoreIgnored", "source.connectSuggested", "session.unignore"].includes(op);
+          const sessionCommand = op === "task.analyze" || op === "task.importTodos";
+          let data = sessionCommand || op === "task.polishPrompt"
+            ? await withClientSignal(res, signal => handler(payload, signal), sessionCommand ? sessionReadClients : null)
+            : direct ? await handler(payload) : commitState(() => handler(payload), reason, {
+            skipTaskTruncation, singleTaskId: SINGLE_TASK_EDITS.has(op) ? payload.id : undefined,
+          });
+          const connKey = data?._key || payload;
+          if (data && typeof data === "object" && Object.hasOwn(data, "_key")) {
+            const { _key, ...publicData } = data;
+            data = publicData;
+          }
+          if (modelSettings && ["aiEnabled", "aiProvider", "aiModel", "aiBudgetMode", "maxAiCallsPerScan", "dailyAiCallLimit"]
+            .some((key) => modelSettings[key] !== state.settings[key])) scanModelAbort?.abort();
+          if (modelSettings && ["aiEnabled", "aiProvider", "aiModel"]
+            .some((key) => modelSettings[key] !== state.settings[key])) explicitAiAbort?.abort();
+          localSources.onCommandSettled(op, payload, connKey);
+          if (op === "backup.restore" || op === "board.reset") lastManualScan = null;
+          if (op === "board.reset") {
+            cache = createEmptyCache();
+            sessionsById.clear();
+            parentToChildren = new Map();
+            persistCache();
+            if (payload.rescan !== false) {
+              const started = startScan("incremental", { manual: true });
+              data = { ...data, rescanStarted: Boolean(started?.ok) };
+            }
+          }
+          const projected = op.startsWith("task.") && data && typeof data === "object"
+            ? data.task ? { ...data, task: textProjection.task(data.task) }
+              : data.id && data.title ? textProjection.task(data) : data
+            : data;
+          json(res, 200, { ok: true, data: projected });
+        } catch (error) {
+          if (res.destroyed) return;
+          if (error?.code === "session-read-busy" || error?.code === "session-read-unavailable") res.setHeader?.("Retry-After", "1");
+          const status = classifyError(error);
+          if (status >= 500) logWarn(`[super-kanban] command ${op} failed: ${String(error?.message || error)}`);
+          json(res, status, {
+            ok: false,
+            error: error?.code || "internal",
+            message: error?.code === "session-read-busy" ? t("会话读取队列已满，请稍后重试。")
+              : error?.code === "session-read-unavailable" ? t("暂时无法读取会话，请稍后重试。")
+              : status >= 500 ? t("服务内部错误，请稍后重试") : String(error?.message || error),
+          });
+        }
+        return;
+      }
+      if (route === "/export" && method === "GET") {
+        const { text, bytes } = encodeBackupFile(buildExport());
+        const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": String(bytes),
+          "Content-Disposition": `attachment; filename="super-kanban-${stamp}.json"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(text);
+        return;
+      }
+      if (route === "/events" && method === "GET") {
+        handleSse(req, res);
+        return;
+      }
+      if (route.startsWith("/session/") && route.endsWith("/tool-call") && route.length > "/session/".length + "/tool-call".length && method === "GET") {
+        const encodedSessionId = route.slice("/session/".length, -"/tool-call".length);
+        const sessionId = decodeId(encodedSessionId);
+        const callId = String(url?.searchParams?.get("callId") || "").trim();
+        if (!sessionId || !callId || callId.length > 200 || /[\u0000-\u001f\u007f]/.test(callId)) {
+          json(res, 400, { ok: false, error: "invalid-input", message: "invalid session id or callId" });
+          return;
+        }
+        const live = liveToolResponse(sessionId, callId);
+        json(res, 200, live || await withSessionRequest(res, (signal) => diskToolResponse(sessionId, callId, signal)));
+        return;
+      }
+      if (route.startsWith("/session/") && method === "GET") {
+        // decodeId rejects malformed escapes and path separators: a session id is
+        // an opaque lookup key, never a filesystem path.
+        const sessionId = decodeId(route.slice("/session/".length));
+        if (!sessionId) {
+          json(res, 400, { ok: false, error: "invalid-input", message: "invalid session id" });
+          return;
+        }
+        // Empty/absent params keep the documented defaults; only real numbers
+        // are paging values (a non-numeric ?limit= must not disable the cap).
+        const afterParam = url?.searchParams?.get("after");
+        const limitParam = url?.searchParams?.get("limit");
+        const afterRaw = afterParam === null || afterParam === "" ? Number.NaN : Number(afterParam);
+        const limitRaw = limitParam === null || limitParam === "" ? Number.NaN : Number(limitParam);
+        const payload = await withSessionRequest(res, (signal) => buildSessionResponse(sessionId, {
+          after: Number.isFinite(afterRaw) ? afterRaw : null,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 200,
+        }, signal));
+        if (!payload) {
+          json(res, 404, { ok: false, error: "session-not-found", message: `session not found: ${sessionId}` });
+          return;
+        }
+        json(res, 200, payload);
+        return;
+      }
+      json(res, 404, { ok: false, error: "not-found", route });
+    } catch (error) {
+      if (res.destroyed) return;
+      if (error?.code === "session-read-busy" || error?.code === "session-read-unavailable") res.setHeader?.("Retry-After", "1");
+      logWarn(`[super-kanban] request failed ${method} ${route}: ${String(error?.message || error)}`);
+      const status = classifyError(error);
+      if (!res.headersSent) {
+        try {
+          json(res, status, {
+            ok: false,
+            error: error?.code || "internal",
+            message: error?.code === "session-read-busy" ? t("会话读取队列已满，请稍后重试。")
+              : error?.code === "session-read-unavailable" ? t("暂时无法读取会话，请稍后重试。")
+              : status >= 500 ? t("服务内部错误，请稍后重试") : String(error?.message || error),
+          });
+        } catch {
+          /* socket already closed */
+        }
+      } else {
+        try {
+          res.end();
+        } catch {
+          /* response already gone */
+        }
+      }
+    } finally {
+      if (fileOp) backupFileInFlight = false;
+    }
+  }
+
+  /* ------------------------------ lifecycle ------------------------ */
+
+  function maybeAutoScan() {
+    if (stopped || scanPromise || loaded.stateWriteBlocked) return;
+    if (aiBusy) {
+      // Never queue a scan behind an explicit AI command: retry on a later tick
+      // and log at most once a minute so a long re-judge cannot spam the host log.
+      if (Date.now() - lastAiBusySkipLoggedAt > 60_000) {
+        lastAiBusySkipLoggedAt = Date.now();
+        logInfo("[super-kanban] auto scan skipped: an explicit AI task is running");
+      }
+      return;
+    }
+    if (!state.settings.autoScan) {
+      turnScanSettledAt = 0;
+      turnScanDeadline = 0;
+      return;
+    }
+    const now = Date.now();
+    const last = Date.parse(state.settings.lastScanAt || "") || 0;
+    const interval = (state.settings.scanIntervalSeconds || 120) * 1000;
+    const turnDue = turnScanDeadline && now >= Math.min(turnScanSettledAt, turnScanDeadline) &&
+      now - lastScanStartedAt >= TURN_SCAN_MIN_INTERVAL_MS;
+    if (turnDue || now - last >= interval) startScan("incremental");
+  }
+
+  function start() {
+    if (stopped || autoTimer) return;
+    aiRoute.subscribeEvents();
+    try {
+      offSessionEvents = ctx?.on?.("session/event", (session, event) => {
+        if (stopped || !event) return;
+        const id = session?.id || session?.header?.id;
+        if (event.type === "working-directory/change") {
+          rememberLiveCwd(id, event.data?.cwd);
+          return;
+        }
+        if (event.type === "tool/call") {
+          const data = event.data && typeof event.data === "object" ? event.data : {};
+          const callId = typeof data.callId === "string" ? data.callId.trim() : "";
+          const name = typeof data.name === "string" ? data.name.trim() : "";
+          if (id && callId && name) {
+            let args = "";
+            if (typeof data.arguments === "string") args = data.arguments;
+            else if (data.arguments && typeof data.arguments === "object" && !Array.isArray(data.arguments)) args = data.arguments;
+            else if (data.arguments !== undefined) {
+              try {
+                args = JSON.stringify(data.arguments);
+              } catch {
+                args = "";
+              }
+            }
+            rememberLiveToolCall(id, {
+              callId,
+              name,
+              args,
+              cwd: liveSessionCwd.get(id) || session?.header?.cwd || metaForSessionId(id)?.cwd || null,
+              seq: Number(event.seq) > 0 ? Number(event.seq) : null,
+              time: Number(event.time) > 0 ? Number(event.time) : Date.now(),
+            });
+          }
+          return;
+        }
+        if (event.type !== "turn/end") return;
+        if (loaded.stateWriteBlocked) return;
+        if (id && (exclusions.entries(state.ignoredSessions).has(id) || exclusions.entries(state.suppressedSessions).has(id))) return;
+        const meta = id ? metaForSessionId(id) : null;
+        const workspaceId = meta?.workspaceId;
+        if (workspaceId && state.settings.excludeWorkspaces.includes(workspaceId)) return;
+        // Pin the finished turn immediately: the card must appear even when the
+        // scan is busy, deferred or disabled. The scan fills in the exact seq.
+        if (id && meta?.origin !== "subagent" && !(Number(meta?.delegationDepth) > 0) && !isMachineDelegatedSession(meta)) {
+          const task = primaryTaskForSession(id);
+          if (task) {
+            let liveMeta = meta;
+            if (liveMeta?.delegatedRev !== 1) liveMeta = classifyLiveSessionMeta(id, liveMeta);
+            const classifiedHuman =
+              !isMachineDelegatedSession(liveMeta) &&
+              !liveMeta?.parseError &&
+              (liveMeta?.delegatedRev === 1 || !liveMeta?.file);
+            // Prefer the event's own sequence; the cached lastTurnEnd is the
+            // previous turn and would dedupe a fresh turn into nothing.
+            const liveSeq = Number(event?.seq) > 0 ? Number(event.seq) : 0;
+            const alreadySeen = liveSeq > 0 && (Object.hasOwn(state.reviewSeen, id) ? Number(state.reviewSeen[id]) || 0 : 0) >= liveSeq;
+            if (classifiedHuman && !alreadySeen && markTaskReview(task, {
+              sessionId: id,
+              seq: liveSeq,
+              at: Date.now(),
+              kind: event?.data?.reason?.kind || "completed",
+            })) {
+              schedulePersist();
+              emitChanged("turn-end", 1);
+            }
+          }
+        }
+        if (!state.settings.autoScan) return;
+        const now = Date.now();
+        turnScanSettledAt = now + TURN_SETTLE_MS;
+        turnScanDeadline ||= now + TURN_SCAN_MAX_WAIT_MS;
+      }, { global: true });
+    } catch {
+      /* Older or minimal hosts still use the interval scan. */
+    }
+    // First scan should happen within ~8s of plugin boot.
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (stopped || scanPromise || aiBusy || loaded.stateWriteBlocked) return;
+      if (state.settings.autoScan) startScan("incremental");
+    }, 3000);
+    if (typeof startupTimer.unref === "function") startupTimer.unref();
+    autoTimer = setInterval(() => { maybeAutoScan(); if (!scanPromise) void localSources.refreshNextSource(); }, 5000);
+    if (typeof autoTimer.unref === "function") autoTimer.unref();
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    for (const client of sessionReadClients) client.abort(Object.assign(new Error("stopped"), { code: "stopped" }));
+    sessionReadClients.clear();
+    sessionReads.stop();
+    localSources.clearCaches();
+    scanCancel = true;
+    scanAbort?.abort();
+    scanModelAbort?.abort();
+    explicitAiAbort?.abort();
+    quickChat.stop();
+    if (startupTimer) clearTimeout(startupTimer);
+    startupTimer = null;
+    if (autoTimer) clearInterval(autoTimer);
+    autoTimer = null;
+    try {
+      if (typeof offSessionEvents === "function") offSessionEvents();
+    } catch {
+      /* disposer is host code */
+    }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    aiRoute.dispose();
+    sseHub.closeAll();
+    recentToolCalls.clear();
+    liveSessionCwd.clear();
+    // Flush once before another host instance can open the store. Settle any
+    // in-flight scan usage and reset an interrupted running flag cleanly.
+    if (scanPromise) {
+      const spent = readAnalyzerBudget();
+      const deltaCalls = Math.max(0, state.scan.aiCalls - scanUsageRecorded.calls);
+      const deltaAttempts = Math.max(0, spent.attempts - scanUsageRecorded.attempts);
+      const deltaTokens = Math.max(0, spent.tokens - scanUsageRecorded.tokens);
+      if (deltaCalls || deltaAttempts || deltaTokens) {
+        recordUsage({ calls: deltaCalls, attempts: deltaAttempts, tokens: deltaTokens });
+        scanUsageRecorded.calls += deltaCalls;
+        scanUsageRecorded.attempts += deltaAttempts;
+        scanUsageRecorded.tokens += deltaTokens;
+      }
+      if (state.scan.state === "running") {
+        state.scan.state = "idle";
+        state.scan.phase = null;
+        state.scan.cancelling = false;
+      }
+    }
+    if (!loaded.stateWriteBlocked && persistState()) persistCache();
+    logInfo("[super-kanban] host service stopped");
+  }
+
+  // The plugin entry never calls start() today; boot autonomously but keep the
+  // documented start()/stop() surface for the host lifetime hooks.
+  start();
+
+  return { handle, start, stop };
+}
+
+export { DEFAULT_SETTINGS, EVIDENCE_LIMIT };
